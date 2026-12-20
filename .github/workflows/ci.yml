@@ -20,14 +20,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jpetrucciani/actions/nix/setup@7235e5692c8aa8906e6c1827313a0a72d3b190e3
+      - uses: jpetrucciani/actions/tektite/setup@1352f18e906f579aeec66e53b555702925dc19ac
+        with:
+          cache: true
 
       - name: Format, check, lint, version sync & test
         shell: bash
         run: |
           set -euo pipefail
-          env="$(nix-build --no-out-link default.nix)"
-          export PATH="${env}/bin:${PATH}"
 
           for f in bins/*.tek crates/*/src/*.tek tests/*.tek; do
             tektite fmt --check "$f"
@@ -76,7 +76,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jpetrucciani/actions/nix/setup@7235e5692c8aa8906e6c1827313a0a72d3b190e3
+      - uses: jpetrucciani/actions/jix/setup@1352f18e906f579aeec66e53b555702925dc19ac
+        with:
+          cache: true
 
       - name: Build static package via buildTektite & smoke test
         shell: bash
