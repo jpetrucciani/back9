@@ -1,0 +1,55 @@
+//! back9-stub — Tiny static remote sidecar supporting `--mode fore|wedge|hook`.
+import back9_mux
+import back9_9p
+import back9_net
+
+pub fn stub_probe_capabilities() -> i64 {
+    let _ = sys_install_signals()
+    let pid = sys_getpid()
+    let _ = sys_userns_available()
+    let _ = sys_tun_available()
+    if pid > 0 {
+        return 1
+    }
+    return 0
+}
+
+pub fn main() -> i64
+    needs { SysRaw }
+{
+    let app = cli_new("back9-stub", "0.1.0", "Tiny static remote sidecar for fore, wedge, and hook")
+    let _ = cli_opt(app, "mode", "m", "Operating mode", "fore")
+    let _ = cli_choices(app, "mode", "fore,wedge,hook")
+    let _ = cli_env(app, "mode", "BACK9_MODE")
+    let _ = cli_path_opt(app, "root", "r", "Root directory to serve", cwd_str())
+    let _ = cli_flag(app, "stdio", "s", "Serve binary back9-mux directly on stdin/stdout")
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+    let mode = cli_get(m, "mode")
+    let root_dir = cli_get(m, "root")
+    if cli_has(m, "stdio") == 1 {
+        let frames = mux_serve_stdio()
+        if frames >= 0 {
+            return 0
+        }
+        return 1
+    }
+    let ok = stub_probe_capabilities()
+    let pid = sys_getpid()
+    var tier = 0
+    trusted {
+        tier = sys_mount_tier()
+    }
+    let mux_srv = mux_serve_tcp(0)
+    let mux_port = mux_tcp_port(mux_srv)
+    let ping = bytes_from_str(f"stub:{mode}:pid={pid}")
+    let pong = mux_tcp_roundtrip(mux_port, 0, 0, ping)
+    let _ = mux_tcp_stop(mux_srv)
+    if ok == 1 && pong.to_str().contains(f"stub:{mode}") == 1 {
+        let _ = str_print(f"back9-stub: ready (modes: fore, wedge, hook; active={mode}, pid={pid}, mount_tier={tier}, root={root_dir})")
+        return 0
+    }
+    return 1
+}

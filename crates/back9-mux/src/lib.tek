@@ -1,0 +1,96 @@
+//! back9-mux — Credit-based multiplexed binary stream framing over a single transport.
+//!
+//! Stream 0 is the prioritized control channel (handshake, SIGWINCH resize, POSIX signal
+//! forwarding, exit status). Streams 1..N carry `NineP`, `Stdio`, and `NetL3` frames with
+//! per-stream flow-control credits formally verified in `tla/Back9MuxFlowControl.tla`.
+//!
+//! ```tek
+//! import std::mux
+//! let m = mux_new()
+//! let sid = mux_open(m, 1, 64)
+//! assert_eq(mux_credit(m, sid), 64)
+//! ```
+import std::mux
+import std::bytes
+import std::chan
+
+pub enum MuxEvent {
+    Resize(i64, i64),
+    Signal(i64),
+    Exit(i64),
+    Closed,
+}
+
+pub struct MuxChannel {
+    pub mux_id: i64,
+    pub stream_id: i64,
+    pub kind: i64,
+}
+
+pub trait Framing {
+    fn channel_kind(self: Self) -> i64
+    fn remaining_credit(self: Self) -> i64
+}
+
+impl Framing for MuxChannel {
+    fn channel_kind(self: Self) -> i64 {
+        return self.kind
+    }
+    fn remaining_credit(self: Self) -> i64 {
+        return mux_credit(self.mux_id, self.stream_id)
+    }
+}
+
+pub fn describe_mux_event(ev: MuxEvent) -> i64 {
+    match ev {
+        MuxEvent::Resize(cols, rows) => {
+            return cols * 1000 + rows
+        },
+        MuxEvent::Signal(sig) => {
+            return 100000 + sig
+        },
+        MuxEvent::Exit(code) => {
+            return code
+        },
+        MuxEvent::Closed => {
+            return -1
+        },
+    }
+}
+
+pub fn back9_open_channel(mux_id: i64, kind: i64, window: i64) -> MuxChannel {
+    let sid = mux_open(mux_id, kind, window)
+    return MuxChannel { mux_id: mux_id, stream_id: sid, kind: kind }
+}
+
+pub fn back9_send_framed_u32(ch: MuxChannel, tag: i64, payload_val: i64) -> i64 {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, tag)
+    let _ = bytes_push_u32_le(b, payload_val)
+    return mux_send_bytes(ch.mux_id, ch.stream_id, b)
+}
+
+test "back9_mux_control_priority_and_enum_match" {
+    let m = mux_new()
+    let ninep = back9_open_channel(m, 1, 8)
+    assert_eq(ninep.channel_kind(), 1)
+    assert_eq(ninep.remaining_credit(), 8)
+    let sent = back9_send_framed_u32(ninep, 100, 42)
+    assert_eq(sent, 8)
+    assert_eq(ninep.remaining_credit(), 0)
+    let ok_ctl = mux_send_control(m, 2, 120, 40)
+    assert_gt(ok_ctl, 0)
+    let ctl_frame = mux_poll_control(m)
+    assert_eq(bytes_get_u8(ctl_frame, 0), 2)
+    assert_eq(bytes_read_u32_le(ctl_frame, 1), 120)
+    assert_eq(bytes_read_u32_le(ctl_frame, 5), 40)
+    let ev = MuxEvent.Resize(120, 40)
+    assert_eq(describe_mux_event(ev), 120040)
+    assert_eq(describe_mux_event(MuxEvent.Exit(0)), 0)
+    assert_eq(describe_mux_event(MuxEvent.Closed), -1)
+    let c1 = chan_new(4)
+    let c2 = chan_new(4)
+    let _ = chan_send(c2, 99)
+    assert_eq(chan_select2(c1, c2), 2)
+    assert_eq(chan_recv(c2), 99)
+}

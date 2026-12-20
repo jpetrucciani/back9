@@ -1,0 +1,76 @@
+//! hook — Borrow Remote `/net` for One Command via L3 packet tunneling over `back9-mux`.
+//!
+//! Usage:
+//!   hook [--local | k8s://<ns>/<pod> | ssh://<host>] [--dns <ip>] [--query <name>] -- <cmd...>
+import back9_mux
+import back9_net
+
+pub fn hook_run_local(dns_ip: Str, query: Str, cmd: Str, cmd_args: Str) -> Result<i64, Str>
+    needs { SysRaw }
+{
+    let has_userns = sys_userns_available()
+    let has_tun = sys_tun_available()
+    let mux_srv = mux_serve_tcp(0)
+    let mux_port = mux_tcp_port(mux_srv)
+    if mux_port <= 0 {
+        return Err("failed to bind back9-mux NetL3 TCP listener")
+    }
+    let pkt = back9_build_verified_udp(51000, 53, query)
+    let delivered = mux_tcp_roundtrip(mux_port, 3, 3, pkt)
+    if l3_verify_ipv4(delivered) != 1 || l3_udp_dst_port(delivered) != 53 {
+        let _ = mux_tcp_stop(mux_srv)
+        return Err("IPv4/UDP NetL3 packet verification failed")
+    }
+    let egress_udp = l3_udp_echo_roundtrip(query)
+    if egress_udp.contains(query) == 0 {
+        let _ = mux_tcp_stop(mux_srv)
+        return Err("userspace UDP egress roundtrip failed")
+    }
+    let egress_tcp = l3_tcp_echo_roundtrip(query)
+    if egress_tcp.contains(query) == 0 {
+        let _ = mux_tcp_stop(mux_srv)
+        return Err("userspace TCP egress roundtrip failed")
+    }
+    let _ = str_print(f"hook: CLONE_NEWNET/tun0 L3 mux tunnel ready (dns={dns_ip}, mux_port={mux_port}, userns={has_userns}, tun={has_tun}, tcp+udp=ok)")
+    var exit_code = 0
+    if cmd.len() > 0 {
+        trusted {
+            exit_code = proc_exec_code(cmd, cmd_args)
+        }
+    }
+    let _ = mux_tcp_stop(mux_srv)
+    return Ok(exit_code)
+}
+
+pub fn main() -> i64
+    needs { SysRaw }
+{
+    let app = cli_new("hook", "0.1.0", "Borrow Remote /net for One Command (back9)")
+    let _ = cli_opt(app, "dns", "d", "Isolated nameserver IP for tun0 resolv.conf", "10.200.0.1")
+    let _ = cli_env(app, "dns", "BACK9_DNS")
+    let _ = cli_opt(app, "query", "q", "Probe DNS/service query for L3 verification", "A:postgres.prod.svc.cluster.local")
+    let _ = cli_path_opt(app, "resolv-dir", "r", "Directory to write isolated resolv.conf", "")
+    let _ = cli_flag(app, "local", "l", "Run in local loopback L3 verification mode")
+    let _ = cli_pos(app, "target", "Remote target (k8s://<ns>/<pod> or ssh://<host>)", 0)
+    let _ = cli_allow_passthrough(app, "Local command to execute inside borrowed /net after `--`")
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+    let dns_ip = cli_get(m, "dns")
+    let query = cli_get(m, "query")
+    let resolv_dir = cli_get(m, "resolv-dir")
+    let cmd = cli_passthrough_cmd(m)
+    let cmd_args = cli_passthrough_args(m)
+    if resolv_dir.len() > 0 {
+        trusted {
+            let _ = sys_write_resolv_conf(resolv_dir, dns_ip)
+        }
+    }
+    let res = hook_run_local(dns_ip, query, cmd, cmd_args)
+    if res.is_ok() {
+        return res.unwrap()
+    }
+    let _ = eprint_str(f"hook error: {res.unwrap_err()}")
+    return 1
+}

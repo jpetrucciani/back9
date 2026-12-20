@@ -1,0 +1,41 @@
+//! back9-net — Userspace IPv4/UDP L3 packet engine (`hook`), RFC 6455 WebSocket framing,
+//! and Kubernetes EphemeralContainer patch builder (`wedge`).
+//!
+//! ```tek
+//! let pkt = l3_build_udp(53001, 53, "dns-query")
+//! assert_eq(l3_verify_ipv4(pkt), 1)
+//! assert_eq(l3_udp_dst_port(pkt), 53)
+//! ```
+import std::bytes
+import std::net_l3
+
+pub fn back9_build_verified_udp(src_port: i64, dst_port: i64, payload: Str) -> Bytes {
+    let pkt = l3_build_udp(src_port, dst_port, payload)
+    let ok = l3_verify_ipv4(pkt)
+    if ok == 0 {
+        return bytes_new()
+    }
+    return pkt
+}
+
+pub fn back9_ws_wrap(cmd: Str) -> Bytes {
+    return ws_encode_text(cmd)
+}
+
+pub fn back9_wedge_k8s_patch(target_container: Str, image: Str, mode: Str) -> Str {
+    return k8s_ephemeral_patch(target_container, image, mode)
+}
+
+test "back9_net_l3_udp_ws_and_k8s_patch" {
+    let pkt = back9_build_verified_udp(41000, 53, "A:service.default.svc")
+    assert_eq(l3_verify_ipv4(pkt), 1)
+    assert_eq(l3_udp_dst_port(pkt), 53)
+    assert_str_eq(l3_udp_payload_str(pkt), "A:service.default.svc")
+    let echoed = l3_udp_echo_roundtrip("back9-hook-egress")
+    assert_str_eq(echoed, "echo:back9-hook-egress")
+    let ws = back9_ws_wrap("strace -p 1")
+    assert_str_eq(ws_decode_text(ws), "strace -p 1")
+    let patch = back9_wedge_k8s_patch("app", "ghcr.io/back9/stub:latest", "wedge")
+    assert_contains(patch, "\"targetContainerName\":\"app\"")
+    assert_contains(patch, "\"ephemeralContainers\"")
+}

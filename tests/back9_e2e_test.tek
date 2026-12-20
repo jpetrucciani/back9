@@ -1,0 +1,78 @@
+//! End-to-end integration tests for the `back9` suite (`fore`, `wedge`, `hook`, `back9-mux`).
+import std::test
+import back9_mux
+import back9_9p
+import back9_net
+
+test "e2e_fore_9p2000l_confinement_and_pty_exec" {
+    let pwd = test_tempdir()
+    let target_file = test_path_join(pwd, "README.md")
+    let _ = fs_write_str(target_file, "# back9 fore mount")
+    assert_eq(back9_is_confined(pwd, "README.md"), 1)
+    assert_lt(back9_is_confined(pwd, "../outside.txt"), 0)
+    let srv = back9_start_local_fs(pwd)
+    assert_gt(ninep_l_port(srv), 0)
+    assert_str_eq(ninep_l_read_str(srv, "README.md"), "# back9 fore mount")
+    assert_eq(ninep_l_stat_size(srv, "README.md"), 18)
+    assert_gt(ninep_l_readdir_count(srv, ""), 0)
+    let _ = ninep_l_stop(srv)
+    var code = 1
+    trusted {
+        code = sys_pty_exec("true", "", 80, 24)
+    }
+    assert_eq(code, 0)
+}
+
+test "e2e_wedge_nix_closure_filter_and_mocked_k8s_api" {
+    let store = test_tempdir()
+    let allowed_drv = test_path_join(store, "abc123-strace")
+    let secret_drv = test_path_join(store, "zzz999-secret")
+    let _ = fs_write_str(allowed_drv, "ELF-strace-bin")
+    let _ = fs_write_str(secret_drv, "DO-NOT-EXPOSE")
+    let srv = back9_start_nix_closure(store, "abc123-strace")
+    assert_gt(ninep_l_port(srv), 0)
+    assert_str_eq(ninep_l_read_str(srv, "abc123-strace"), "ELF-strace-bin")
+    assert_str_eq(ninep_l_read_str(srv, "zzz999-secret"), "")
+    let _ = ninep_l_stop(srv)
+    let _ = test_mock_reset()
+    let api_url = "https://k8s.local/api/v1/namespaces/prod/pods/web-0/ephemeralcontainers"
+    let _ = test_mock_http(api_url, 200, "{\"status\":\"attached\",\"ephemeral\":\"back9-wedge\"}")
+    let patch = back9_wedge_k8s_patch("web", "ghcr.io/back9/stub:latest", "wedge")
+    assert_contains(patch, "ephemeralContainers")
+    let status = test_http_post_status(api_url, patch)
+    let resp = test_http_post_body(api_url, patch)
+    assert_eq(status, 200)
+    assert_contains(resp, "attached")
+    let frame = back9_ws_wrap("strace -p 1")
+    assert_str_eq(ws_decode_text(frame), "strace -p 1")
+    let _ = test_mock_reset()
+}
+
+test "e2e_hook_l3_packet_tunnel_and_udp_egress" {
+    let m = mux_new()
+    let net_ch = back9_open_channel(m, 3, 2048)
+    let pkt = back9_build_verified_udp(49152, 53, "A:internal.svc.cluster.local")
+    let n_sent = mux_send_bytes(net_ch.mux_id, net_ch.stream_id, pkt)
+    assert_gt(n_sent, 28)
+    let delivered = mux_recv_bytes(net_ch.mux_id, net_ch.stream_id)
+    assert_eq(l3_verify_ipv4(delivered), 1)
+    assert_eq(l3_udp_dst_port(delivered), 53)
+    assert_str_eq(l3_udp_payload_str(delivered), "A:internal.svc.cluster.local")
+    let reply = l3_udp_echo_roundtrip("clusterip-udp-ok")
+    assert_str_eq(reply, "echo:clusterip-udp-ok")
+}
+
+test "e2e_back9_mux_fuzz_credit_invariant" {
+    let m = mux_new()
+    let ch = back9_open_channel(m, 1, 64)
+    let v = test_fuzz_i64(1, 1000)
+    let sent = back9_send_framed_u32(ch, 7, v)
+    assert_eq(sent, 8)
+    assert_eq(ch.remaining_credit(), 56)
+    assert_eq(mux_replenish(m, ch.stream_id, 8), 64)
+    assert_eq(ch.remaining_credit(), 64)
+    assert_gt(mux_send_control(m, 3, 15, 0), 0)
+    let ctl = mux_poll_control(m)
+    assert_eq(bytes_get_u8(ctl, 0), 3)
+    assert_eq(bytes_read_u32_le(ctl, 1), 15)
+}

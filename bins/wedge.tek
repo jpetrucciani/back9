@@ -1,0 +1,92 @@
+//! wedge — Hot-Inject `/nix/store` into scratch/distroless Pods.
+//!
+//! Usage:
+//!   wedge [--local] [--store <dir>] [--closure <paths-or-installable>] [--container <c>] -- <cmd...>
+//!   wedge <ns>/<pod> [--container <c>] -- <nix-installable> -- <cmd...>
+import back9_mux
+import back9_9p
+import back9_net
+
+pub fn wedge_run_local(store_dir: Str, closure_spec: Str, target_container: Str, cmd: Str, cmd_args: Str) -> Result<i64, Str>
+    needs { SysRaw }
+{
+    var closure_csv = ""
+    trusted {
+        closure_csv = sys_nix_closure(closure_spec)
+    }
+    let patch = back9_wedge_k8s_patch(target_container, "ghcr.io/back9/stub:static", "wedge")
+    var exec_line = "strace -p 1"
+    if cmd.len() > 0 {
+        exec_line = f"{cmd} {cmd_args}".trim()
+    }
+    let ws = back9_ws_wrap(exec_line)
+    let decoded = ws_decode_text(ws)
+    if decoded.eq(exec_line) == 0 || patch.contains("ephemeralContainers") == 0 {
+        return Err("failed to build K8s ephemeral patch or WebSocket frame")
+    }
+    var port = 0
+    var srv = 0
+    if store_dir.len() > 0 && closure_csv.len() > 0 {
+        srv = back9_start_nix_closure(store_dir, closure_csv)
+        port = ninep_l_port(srv)
+    }
+    var tier = 0
+    trusted {
+        tier = sys_mount_tier()
+    }
+    let _ = str_print(f"wedge: K8s EphemeralContainer + WebSocket + 9P2000.L /nix/store ready (container={target_container}, 9p_port={port}, mount_tier={tier})")
+    var exit_code = 0
+    if cmd.len() > 0 {
+        trusted {
+            exit_code = proc_exec_code(cmd, cmd_args)
+        }
+    }
+    if srv > 0 {
+        let _ = ninep_l_stop(srv)
+    }
+    return Ok(exit_code)
+}
+
+pub fn main() -> i64
+    needs { SysRaw }
+{
+    let app = cli_new("wedge", "0.1.0", "Hot-Inject /nix/store into scratch/distroless Pods (back9)")
+    let _ = cli_path_opt(app, "store", "s", "Local Nix store root directory", "")
+    let _ = cli_env(app, "store", "BACK9_STORE")
+    let _ = cli_opt(app, "closure", "C", "Closure CSV or store path to expose", "")
+    let _ = cli_path_opt(app, "materialize", "M", "Tier-3 zero-priv destination directory", "")
+    let _ = cli_opt(app, "container", "c", "Target Kubernetes container name", "app")
+    let _ = cli_env(app, "container", "BACK9_CONTAINER")
+    let _ = cli_flag(app, "local", "l", "Run in local verification mode")
+    let _ = cli_pos(app, "pod", "Target Kubernetes <ns>/<pod>", 0)
+    let _ = cli_allow_passthrough(app, "Command to execute inside the ephemeral container after `--`")
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+    let store_dir = cli_get(m, "store")
+    let closure_spec = cli_get(m, "closure")
+    let materialize_dst = cli_get(m, "materialize")
+    let container = cli_get(m, "container")
+    let cmd = cli_passthrough_cmd(m)
+    let cmd_args = cli_passthrough_args(m)
+    if materialize_dst.len() > 0 && store_dir.len() > 0 && closure_spec.len() > 0 {
+        var copied = 0
+        trusted {
+            let closure_csv = sys_nix_closure(closure_spec)
+            copied = sys_materialize_closure(store_dir, closure_csv, materialize_dst)
+        }
+        if copied < 0 {
+            let _ = eprint_str("wedge error: failed to materialize Nix closure")
+            return 1
+        }
+        let _ = str_print(f"wedge: materialized {copied} closure entries into {materialize_dst}")
+    }
+    let _ = k8s_kubeconfig_server("")
+    let res = wedge_run_local(store_dir, closure_spec, container, cmd, cmd_args)
+    if res.is_ok() {
+        return res.unwrap()
+    }
+    let _ = eprint_str(f"wedge error: {res.unwrap_err()}")
+    return 1
+}

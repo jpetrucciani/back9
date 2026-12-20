@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tektite:
+    name: Tektite (fmt, check, lint, test) — ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: jpetrucciani/actions/tektite/setup@7235e5692c8aa8906e6c1827313a0a72d3b190e3
+        with:
+          cache: true
+
+      - name: Format, check, lint, version sync & test
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in bins/*.tek crates/*/src/*.tek tests/*.tek; do
+            tektite fmt --check "$f"
+          done
+
+          for b in bins/*.tek; do
+            tektite check --allow-sys-raw "$b"
+            tektite lint --json "$b" | python3 -c '
+          import json, sys
+          diags = json.load(sys.stdin)
+          bad = [d for d in diags if d.get("severity") != "note"]
+          if bad:
+              for d in bad:
+                  sev = d.get("severity")
+                  code = d.get("code")
+                  line = d.get("line")
+                  msg = d.get("message")
+                  print(f"{sev}[{code}] line {line}: {msg}", file=sys.stderr)
+              sys.exit(1)
+          print(f"tektite lint ok: 0 warnings/errors ({len(diags)} SysRaw audit notes)")
+          '
+          done
+
+          python3 - <<'PY'
+          import pathlib, re, sys, tomllib
+          version = tomllib.loads(pathlib.Path("tektite.toml").read_text(encoding="utf-8"))["package"]["version"]
+          for path in sorted(pathlib.Path("bins").glob("*.tek")):
+              text = path.read_text(encoding="utf-8")
+              m = re.search(r'cli_new\("[^"]+",\s*"([^"]+)"', text)
+              if not m or m.group(1) != version:
+                  got = m.group(1) if m else "<missing>"
+                  sys.exit(f"error: {path} cli_new version {got!r} != tektite.toml {version!r}")
+          print(f"Verified all 4 CLI versions match tektite.toml ({version}).")
+          PY
+
+          tektite test .
+          tektite test --doc .
+
+  nix-build:
+    name: Nix buildTektite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: jpetrucciani/actions/jix/setup@7235e5692c8aa8906e6c1827313a0a72d3b190e3
+        with:
+          cache: true
+
+      - name: Build static package via buildTektite & smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(nix-build --no-out-link -A pkg)"
+          for b in fore wedge hook back9-stub; do
+            "$out/bin/$b" --version
+            "$out/bin/$b" --completions bash >/dev/null
+            "$out/bin/$b" --manpage >/dev/null
+            if [[ "${RUNNER_OS}" == "Linux" ]]; then
+              if ldd "$out/bin/$b" 2>&1 | grep -q '=>'; then
+                echo "error: expected statically linked binary for $b" >&2
+                ldd "$out/bin/$b" >&2
+                exit 1
+              fi
+            fi
+          done
+          "$out/bin/back9-stub" --mode fore
+          "$out/bin/fore" --stub "$out/bin/back9-stub" --mount "$PWD"
+
+  tla:
+    name: TLA+ Formal Verification (everystate)
+    if: hashFiles('tla/*.tla') != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: ./scripts/verify-tla.sh
+
+  release-readiness:
+    name: Check tektite.toml / CHANGELOG.md sync
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate CHANGELOG.md if tektite.toml version is untagged
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c '
+          import tomllib, pathlib
+          data = tomllib.loads(pathlib.Path("tektite.toml").read_text(encoding="utf-8"))
+          print(data["package"]["version"])
+          ')"
+          if git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; then
+            echo "Version ${VERSION} is already tagged; no release bump in this PR."
+            exit 0
+          fi
+          echo "Detected untagged tektite.toml version ${VERSION}; verifying CHANGELOG.md..."
+          python3 - "${VERSION}" <<'PY'
+          import pathlib, re, sys
+          version = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(f"error: tektite.toml bumped to {version}, but CHANGELOG.md lacks a non-empty '## [{version}]' section.")
+          print(f"Found valid CHANGELOG.md entry for {version}.")
+          PY

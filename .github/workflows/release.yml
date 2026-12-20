@@ -1,0 +1,317 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild and update release even if tag already exists'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check tektite.toml version & CHANGELOG.md
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        name: Resolve version, tag existence, CLI sync, and changelog entry
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c '
+          import tomllib, pathlib
+          data = tomllib.loads(pathlib.Path("tektite.toml").read_text(encoding="utf-8"))
+          ver = data.get("package", {}).get("version")
+          if not ver:
+              raise SystemExit("error: could not find [package].version in tektite.toml")
+          print(ver)
+          ')"
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          TAG_EXISTS=false
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            TAG_EXISTS=true
+          fi
+
+          if [[ "${TAG_EXISTS}" == "true" && "${{ inputs.force }}" != "true" ]]; then
+            echo "Tag ${TAG} already exists on origin; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          python3 - "${VERSION}" <<'PY'
+          import pathlib, re, sys
+          version = sys.argv[1]
+          for path in sorted(pathlib.Path("bins").glob("*.tek")):
+              text = path.read_text(encoding="utf-8")
+              m = re.search(r'cli_new\("[^"]+",\s*"([^"]+)"', text)
+              if not m or m.group(1) != version:
+                  got = m.group(1) if m else "<missing>"
+                  sys.exit(f"error: {path} cli_new version {got!r} != tektite.toml {version!r}")
+          p = pathlib.Path("CHANGELOG.md")
+          if not p.is_file():
+              sys.exit("error: CHANGELOG.md not found")
+          text = p.read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(f"error: CHANGELOG.md is missing a non-empty '## [{version}]' section for release {version}")
+          print(f"Verified CHANGELOG.md section and CLI versions for {version}.")
+          PY
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "Ready to build and release ${TAG}."
+
+  build:
+    name: Build (${{ matrix.nix_system }})
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - nix_system: x86_64-linux
+            os: ubuntu-latest
+            is_linux: true
+          - nix_system: aarch64-linux
+            os: ubuntu-24.04-arm
+            is_linux: true
+          - nix_system: aarch64-darwin
+            os: macos-latest
+            is_linux: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: jpetrucciani/actions/jix/setup@7235e5692c8aa8906e6c1827313a0a72d3b190e3
+        with:
+          cache: true
+
+      - name: Build, verify, and package release archive
+        shell: bash
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          NIX_SYSTEM: ${{ matrix.nix_system }}
+          IS_LINUX: ${{ matrix.is_linux }}
+        run: |
+          set -euo pipefail
+          OUT="$(nix-build --no-out-link -A pkg)"
+          ARCHIVE="back9-${TAG}-${NIX_SYSTEM}"
+          STAGE="dist/${ARCHIVE}"
+
+          mkdir -p \
+            "${STAGE}/bin" \
+            "${STAGE}/share/bash-completion/completions" \
+            "${STAGE}/share/fish/vendor_completions.d" \
+            "${STAGE}/share/zsh/site-functions" \
+            "${STAGE}/share/man/man1" \
+            "dist/static/${NIX_SYSTEM}"
+
+          for b in fore wedge hook back9-stub; do
+            BIN="${OUT}/bin/${b}"
+            cp "${BIN}" "${STAGE}/bin/${b}"
+            chmod +x "${STAGE}/bin/${b}"
+
+            file "${STAGE}/bin/${b}"
+            if [[ "${IS_LINUX}" == "true" ]]; then
+              if ldd "${STAGE}/bin/${b}" 2>&1 | grep -q '=>'; then
+                echo "error: expected statically linked musl binary for ${b}, got dynamic dependencies:" >&2
+                ldd "${STAGE}/bin/${b}" >&2
+                exit 1
+              fi
+            fi
+
+            "${STAGE}/bin/${b}" --version
+
+            "${STAGE}/bin/${b}" --completions bash > "${STAGE}/share/bash-completion/completions/${b}"
+            "${STAGE}/bin/${b}" --completions fish > "${STAGE}/share/fish/vendor_completions.d/${b}.fish"
+            "${STAGE}/bin/${b}" --completions zsh > "${STAGE}/share/zsh/site-functions/_${b}"
+            "${STAGE}/bin/${b}" --manpage > "${STAGE}/share/man/man1/${b}.1"
+
+            cp "${BIN}" "dist/static/${NIX_SYSTEM}/${b}"
+            chmod +x "dist/static/${NIX_SYSTEM}/${b}"
+            if command -v sha256sum >/dev/null 2>&1; then
+              (cd "dist/static/${NIX_SYSTEM}" && sha256sum "${b}" > "${b}.sha256")
+            else
+              (cd "dist/static/${NIX_SYSTEM}" && shasum -a 256 "${b}" > "${b}.sha256")
+            fi
+          done
+
+          for doc in LICENSE README.md CHANGELOG.md; do
+            if [[ -f "${doc}" ]]; then
+              cp "${doc}" "${STAGE}/"
+            fi
+          done
+
+          tar -C dist -czf "dist/${ARCHIVE}.tar.gz" "${ARCHIVE}"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.nix_system }}
+          path: dist/back9-*.tar.gz
+          if-no-files-found: error
+
+      - name: Upload static binary artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-${{ matrix.nix_system }}
+          path: dist/static/${{ matrix.nix_system }}
+          if-no-files-found: error
+
+  release:
+    name: Create Tag & GitHub Release
+    needs: [check, build]
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Download standalone static binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: static
+          pattern: static-*
+
+      - name: Stage standalone binaries and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sys in x86_64-linux aarch64-linux aarch64-darwin; do
+            for b in fore wedge hook back9-stub; do
+              cp "static/static-${sys}/${b}" "artifacts/${b}-${sys}"
+              chmod +x "artifacts/${b}-${sys}"
+            done
+          done
+          cd artifacts
+          sha256sum \
+            back9-*.tar.gz \
+            fore-x86_64-linux fore-aarch64-linux fore-aarch64-darwin \
+            wedge-x86_64-linux wedge-aarch64-linux wedge-aarch64-darwin \
+            hook-x86_64-linux hook-aarch64-linux hook-aarch64-darwin \
+            back9-stub-x86_64-linux back9-stub-aarch64-linux back9-stub-aarch64-darwin \
+            | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re
+          version = os.environ["VERSION"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              raise SystemExit(f"error: missing CHANGELOG.md section for {version}")
+          pathlib.Path("release-notes.md").write_text(m.group(1).strip() + "\n", encoding="utf-8")
+          PY
+
+      - name: Create Tag & Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: back9 ${{ needs.check.outputs.tag }}
+          body_path: release-notes.md
+          generate_release_notes: false
+          files: |
+            artifacts/back9-*.tar.gz
+            artifacts/fore-*
+            artifacts/wedge-*
+            artifacts/hook-*
+            artifacts/back9-stub-*
+            artifacts/SHA256SUMS.txt
+
+  publish-static:
+    name: Publish static.g7c.us (R2)
+    needs: [check, build]
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - name: Download static binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: static
+          pattern: static-*
+
+      - name: Upload binaries and /latest to Cloudflare R2
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL || secrets.JFMT_ENDPOINT_URL }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID || secrets.JFMT_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY || secrets.JFMT_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET || vars.R2_BUCKET || 'gemologic-static' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${R2_ENDPOINT_URL}" || -z "${R2_ACCESS_KEY_ID}" || -z "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "Skipping static.g7c.us publish: R2 secrets are not configured."
+            exit 0
+          fi
+
+          export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
+          export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
+          export AWS_REGION=auto
+          export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+          export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+
+          for sys in x86_64-linux aarch64-linux aarch64-darwin; do
+            for b in fore wedge hook back9-stub; do
+              bin="static/static-${sys}/${b}"
+              sha="static/static-${sys}/${b}.sha256"
+              if [[ ! -s "${bin}" || ! -s "${sha}" ]]; then
+                echo "error: missing static binary artifact for ${sys}/${b}" >&2
+                exit 1
+              fi
+              aws --endpoint-url "${R2_ENDPOINT_URL}" s3api put-object \
+                --bucket "${R2_BUCKET}" \
+                --key "back9/${VERSION}/bin/${sys}/${b}" \
+                --body "${bin}" \
+                --content-type "application/octet-stream" \
+                --cache-control "public, max-age=31536000, immutable"
+              aws --endpoint-url "${R2_ENDPOINT_URL}" s3api put-object \
+                --bucket "${R2_BUCKET}" \
+                --key "back9/${VERSION}/bin/${sys}/${b}.sha256" \
+                --body "${sha}" \
+                --content-type "text/plain; charset=utf-8" \
+                --cache-control "public, max-age=31536000, immutable"
+            done
+          done
+
+          # Flip /latest only after all platform binaries are uploaded
+          printf '%s' "${VERSION}" > latest.txt
+          aws --endpoint-url "${R2_ENDPOINT_URL}" s3api put-object \
+            --bucket "${R2_BUCKET}" \
+            --key "back9/latest" \
+            --body "latest.txt" \
+            --content-type "text/plain; charset=utf-8" \
+            --cache-control "public, max-age=60"

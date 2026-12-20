@@ -1,0 +1,15 @@
+.db
+.direnv
+/result*
+/tmp
+
+# tektite
+target/
+
+# docs
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
+
+# tla
+tla/*_trace.jsonl

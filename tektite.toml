@@ -1,0 +1,33 @@
+[package]
+name = "back9"
+version = "0.1.0"
+edition = "2026"
+capabilities = ["sys_raw"]
+
+[workspace]
+members = [
+    "crates/back9-mux",
+    "crates/back9-9p",
+    "crates/back9-net",
+]
+
+[[bin]]
+name = "fore"
+path = "bins/fore.tek"
+
+[[bin]]
+name = "wedge"
+path = "bins/wedge.tek"
+
+[[bin]]
+name = "hook"
+path = "bins/hook.tek"
+
+[[bin]]
+name = "back9-stub"
+path = "bins/back9_stub.tek"
+
+[build]
+runtime = "auto"
+strip = false
+debug = false

@@ -1,0 +1,48 @@
+//! back9-9p — 9P2000.L (Linux `v9fs` dialect) server & providers for `fore` and `wedge`.
+//!
+//! Enforces strict root confinement via `sys_resolve_beneath` so remote workloads cannot
+//! traverse outside the mounted `$PWD` or Nix closure.
+//!
+//! ```tek
+//! trusted {
+//!     let cmd = sys_mount_9p_cmd("127.0.0.1", 5640, "/mnt/back9")
+//!     assert_contains(cmd, "version=9p2000.L")
+//! }
+//! ```
+import std::ninep_l
+import std::sys_raw
+
+pub fn back9_v9fs_mount_cmd(host: Str, port: i64, mountpoint: Str) -> Str
+    needs { SysRaw }
+{
+    trusted {
+        return sys_mount_9p_cmd(host, port, mountpoint)
+    }
+}
+
+pub fn back9_is_confined(root: Str, rel: Str) -> i64 {
+    return sys_resolve_beneath(root, rel)
+}
+
+pub fn back9_start_local_fs(root: Str) -> i64 {
+    return ninep_l_serve_local(root)
+}
+
+pub fn back9_start_nix_closure(store_root: Str, allowed_csv: Str) -> i64 {
+    return ninep_l_serve_nix_closure(store_root, allowed_csv)
+}
+
+test "back9_9p_confinement_and_mount_cmd" {
+    let dir = test_tempdir()
+    let fpath = test_path_join(dir, "hello.txt")
+    let _ = fs_write_str(fpath, "from-local-pwd")
+    assert_eq(back9_is_confined(dir, "hello.txt"), 1)
+    assert_lt(back9_is_confined(dir, "../../etc/passwd"), 0)
+    let srv = back9_start_local_fs(dir)
+    assert_gt(ninep_l_port(srv), 0)
+    assert_str_eq(ninep_l_read_str(srv, "hello.txt"), "from-local-pwd")
+    let _ = ninep_l_stop(srv)
+    let mount_cmd = back9_v9fs_mount_cmd("127.0.0.1", 5640, "/mnt/back9")
+    assert_contains(mount_cmd, "trans=tcp")
+    assert_contains(mount_cmd, "version=9p2000.L")
+}
