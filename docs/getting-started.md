@@ -15,7 +15,7 @@ Prebuilt archives (`back9-vX.Y.Z-<system>.tar.gz`, bundling all four binaries, s
 - **Static binary mirror:** `https://static.g7c.us/back9/<version>/bin/<system>/<bin>` (with `/back9/latest` pointing to the current release)
 
 ```bash
-# Example: fetch the latest `fore` binary (available once v0.1.0 is published)
+# Example: fetch the latest `fore` binary and verify its SHA-256
 SYS="x86_64-linux" # or aarch64-linux, aarch64-darwin
 VER="$(curl -fsSL https://static.g7c.us/back9/latest)"
 curl -fsSLO "https://static.g7c.us/back9/${VER}/bin/${SYS}/fore"

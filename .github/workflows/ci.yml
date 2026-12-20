@@ -25,7 +25,10 @@ jobs:
       - name: Format, check, lint, version sync & test
         shell: bash
         run: |
-          nix-shell default.nix --run 'bash -euo pipefail -s' <<'EOF'
+          set -euo pipefail
+          env="$(nix-build --no-out-link default.nix)"
+          export PATH="${env}/bin:${PATH}"
+
           for f in bins/*.tek crates/*/src/*.tek tests/*.tek; do
             tektite fmt --check "$f"
           done
@@ -62,7 +65,6 @@ jobs:
 
           tektite test .
           tektite test --doc .
-          EOF
 
   nix-build:
     name: Nix buildTektite (${{ matrix.os }})

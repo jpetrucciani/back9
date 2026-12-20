@@ -38,7 +38,7 @@ Plan 9 treated filesystems, compute, and `/net` as interchangeable namespaces se
 
 ### Prebuilt Releases
 
-Once `v0.1.0` is published, release archives (`back9-vX.Y.Z-<system>.tar.gz`, bundling all four binaries, shell completions, and manpages), standalone binaries, and `SHA256SUMS.txt` are available for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` on [GitHub Releases](https://github.com/jpetrucciani/back9/releases) and `https://static.g7c.us/back9/<version>/bin/<system>/<bin>`. See [Getting Started](docs/getting-started.md) for checksum-verified download commands.
+Release archives (`back9-vX.Y.Z-<system>.tar.gz`, bundling all four binaries, shell completions, and manpages), standalone binaries, and `SHA256SUMS.txt` are available for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` on [GitHub Releases](https://github.com/jpetrucciani/back9/releases) and `https://static.g7c.us/back9/<version>/bin/<system>/<bin>`. See [Getting Started](docs/getting-started.md) for checksum-verified download commands.
 
 ### Build with Nix (`pkgs.buildTektite`)
 
