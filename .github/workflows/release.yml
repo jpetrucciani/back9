@@ -100,9 +100,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jpetrucciani/actions/jix/setup@7235e5692c8aa8906e6c1827313a0a72d3b190e3
-        with:
-          cache: true
+      - uses: jpetrucciani/actions/nix/setup@7235e5692c8aa8906e6c1827313a0a72d3b190e3
 
       - name: Build, verify, and package release archive
         shell: bash

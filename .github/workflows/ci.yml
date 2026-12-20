@@ -20,14 +20,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jpetrucciani/actions/tektite/setup@7235e5692c8aa8906e6c1827313a0a72d3b190e3
-        with:
-          cache: true
+      - uses: jpetrucciani/actions/nix/setup@7235e5692c8aa8906e6c1827313a0a72d3b190e3
 
       - name: Format, check, lint, version sync & test
         shell: bash
         run: |
-          set -euo pipefail
+          nix-shell default.nix --run 'bash -euo pipefail -s' <<'EOF'
           for f in bins/*.tek crates/*/src/*.tek tests/*.tek; do
             tektite fmt --check "$f"
           done
@@ -64,6 +62,7 @@ jobs:
 
           tektite test .
           tektite test --doc .
+          EOF
 
   nix-build:
     name: Nix buildTektite (${{ matrix.os }})
@@ -75,9 +74,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jpetrucciani/actions/jix/setup@7235e5692c8aa8906e6c1827313a0a72d3b190e3
-        with:
-          cache: true
+      - uses: jpetrucciani/actions/nix/setup@7235e5692c8aa8906e6c1827313a0a72d3b190e3
 
       - name: Build static package via buildTektite & smoke test
         shell: bash
@@ -101,7 +98,6 @@ jobs:
 
   tla:
     name: TLA+ Formal Verification (everystate)
-    if: hashFiles('tla/*.tla') != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
