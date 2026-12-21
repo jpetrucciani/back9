@@ -1,5 +1,5 @@
-//! back9-net — Userspace IPv4/UDP L3 packet engine (`hook`), RFC 6455 WebSocket framing,
-//! and Kubernetes EphemeralContainer patch builder (`wedge`).
+//! back9-net — Pure-Tektite Kubernetes HTTPS/mTLS + RFC 6455 WebSocket (`v4.channel.k8s.io`) client
+//! (`wedge`) and zero-privilege userspace IPv4/TCP/UDP L3 egress engine (`hook`).
 //!
 //! ```tek
 //! let pkt = l3_build_udp(53001, 53, "dns-query")
@@ -7,7 +7,9 @@
 //! assert_eq(l3_udp_dst_port(pkt), 53)
 //! ```
 import std::bytes
+import std::fs
 import std::net_l3
+import std::sys_raw
 
 pub fn back9_build_verified_udp(src_port: i64, dst_port: i64, payload: Str) -> Bytes {
     let pkt = l3_build_udp(src_port, dst_port, payload)
@@ -26,6 +28,1269 @@ pub fn back9_wedge_k8s_patch(target_container: Str, image: Str, mode: Str) -> St
     return k8s_ephemeral_patch(target_container, image, mode)
 }
 
+pub fn k8s_build_ephemeral_patch_named(name: Str, target_container: Str, image: Str, mode: Str) -> Str {
+    var tc = ""
+    if target_container.len() > 0 {
+        tc = f"\"targetContainerName\":\"{target_container}\","
+    }
+    return f"{{\"spec\":{{\"ephemeralContainers\":[{{\"name\":\"{name}\",{tc}\"image\":\"{image}\",\"command\":[\"/back9-stub\",\"--mode\",\"{mode}\",\"--stdio\"],\"stdin\":true,\"tty\":false}}]}}}}"
+}
+
+fn net_bytes_to_buf(b: Bytes) -> i64 {
+    let n = bytes_len(b)
+    var cap = 16
+    if n > 0 {
+        cap = n
+    }
+    let bh = buf_new(cap)
+    var i = 0
+    while i < n {
+        let _ = buf_push(bh, bytes_get_u8(b, i))
+        i = i + 1
+    }
+    return bh
+}
+
+fn net_buf_slice_bytes(bh: i64, off: i64, len: i64) -> Bytes {
+    let out = bytes_new()
+    var i = 0
+    while i < len {
+        let _ = bytes_push_u8(out, buf_get(bh, off + i))
+        i = i + 1
+    }
+    return out
+}
+
+fn net_buf_drop_prefix(bh: i64, count: i64) -> i64 {
+    let total = buf_len(bh)
+    if count <= 0 {
+        return 0
+    }
+    if count >= total {
+        let _ = buf_clear(bh)
+        return 0
+    }
+    let rem = total - count
+    var i = 0
+    while i < rem {
+        let _ = buf_set(bh, i, buf_get(bh, count + i))
+        i = i + 1
+    }
+    let _ = buf_resize(bh, rem)
+    return 0
+}
+
+fn net_strip_quotes(s: Str) -> Str {
+    let t = s.trim()
+    let n = t.len()
+    if n >= 2 {
+        if str_starts_with(t, "\"") == 1 && str_ends_with(t, "\"") == 1 || str_starts_with(t, "'") == 1 && str_ends_with(t, "'") == 1 {
+            return str_slice(t, 1, n - 1)
+        }
+    }
+    return t
+}
+
+fn net_yaml_val(line: Str, key: Str) -> Str {
+    let trimmed = line.trim()
+    var work = trimmed
+    if str_starts_with(work, "- ") == 1 {
+        work = str_slice(work, 2, work.len()).trim()
+    }
+    let prefix = f"{key}:"
+    if str_starts_with(work, prefix) == 0 {
+        return ""
+    }
+    return net_strip_quotes(str_slice(work, prefix.len(), work.len()))
+}
+
+pub struct K8sConfig {
+    pub server: Str,
+    pub scheme: Str,
+    pub host: Str,
+    pub port: i64,
+    pub base_path: Str,
+    pub ca_pem: Str,
+    pub client_cert_pem: Str,
+    pub client_key_pem: Str,
+    pub bearer_token: Str,
+    pub ok: i64,
+}
+
+pub fn k8s_parse_server_url(server: Str) -> K8sConfig {
+    var scheme = "https"
+    var rest = server.trim()
+    if str_starts_with(rest, "https://") == 1 {
+        scheme = "https"
+        rest = str_slice(rest, 8, rest.len())
+    } else if str_starts_with(rest, "http://") == 1 {
+        scheme = "http"
+        rest = str_slice(rest, 7, rest.len())
+    }
+    var hostport = rest
+    var base_path = ""
+    let slash_idx = str_index_of(rest, "/")
+    if slash_idx >= 0 {
+        hostport = str_slice(rest, 0, slash_idx)
+        base_path = str_slice(rest, slash_idx, rest.len())
+        if str_ends_with(base_path, "/") == 1 && base_path.len() > 1 {
+            base_path = str_slice(base_path, 0, base_path.len() - 1)
+        }
+    }
+    var host = hostport
+    var port = 80
+    if scheme.eq("https") == 1 {
+        port = 443
+    }
+    let colon_idx = str_index_of(hostport, ":")
+    if colon_idx >= 0 {
+        host = str_slice(hostport, 0, colon_idx)
+        let pstr = str_slice(hostport, colon_idx + 1, hostport.len())
+        port = str_to_i64(pstr, port)
+    }
+    var ok_flag = 0
+    if host.len() > 0 {
+        ok_flag = 1
+    }
+    return K8sConfig { server: server, scheme: scheme, host: host, port: port, base_path: base_path, ca_pem: "", client_cert_pem: "", client_key_pem: "", bearer_token: "", ok: ok_flag }
+}
+
+pub fn k8s_parse_kubeconfig_str(yaml: Str) -> K8sConfig {
+    let n = str_split_count(yaml, "\n")
+    var cur_ctx = ""
+    var i = 0
+    while i < n {
+        let line = str_split_get(yaml, "\n", i)
+        let v = net_yaml_val(line, "current-context")
+        if v.len() > 0 {
+            cur_ctx = v
+            break
+        }
+        i = i + 1
+    }
+    var target_cluster = ""
+    var target_user = ""
+    var section = ""
+    var item_cluster = ""
+    var item_user = ""
+    var item_name = ""
+    i = 0
+    while i < n {
+        let line = str_split_get(yaml, "\n", i)
+        let tr = line.trim()
+        if str_starts_with(line, "contexts:") == 1 {
+            section = "contexts"
+        } else if str_starts_with(line, "clusters:") == 1 {
+            section = "clusters"
+        } else if str_starts_with(line, "users:") == 1 {
+            section = "users"
+        } else if section.eq("contexts") == 1 {
+            if str_starts_with(tr, "- ") == 1 {
+                if item_name.len() > 0 && (cur_ctx.len() == 0 || item_name.eq(cur_ctx) == 1) && target_cluster.len() == 0 {
+                    target_cluster = item_cluster
+                    target_user = item_user
+                }
+                item_cluster = ""
+                item_user = ""
+                item_name = ""
+            }
+            let c = net_yaml_val(line, "cluster")
+            if c.len() > 0 {
+                item_cluster = c
+            }
+            let u = net_yaml_val(line, "user")
+            if u.len() > 0 {
+                item_user = u
+            }
+            let nm = net_yaml_val(line, "name")
+            if nm.len() > 0 {
+                item_name = nm
+            }
+        }
+        i = i + 1
+    }
+    if item_name.len() > 0 && (cur_ctx.len() == 0 || item_name.eq(cur_ctx) == 1) && target_cluster.len() == 0 {
+        target_cluster = item_cluster
+        target_user = item_user
+    }
+    var server = ""
+    var ca_pem = ""
+    var ca_file = ""
+    var cur_srv = ""
+    var cur_ca = ""
+    var cur_caf = ""
+    var cur_nm = ""
+    section = ""
+    i = 0
+    while i < n {
+        let line = str_split_get(yaml, "\n", i)
+        let tr = line.trim()
+        if str_starts_with(line, "clusters:") == 1 {
+            section = "clusters"
+        } else if str_starts_with(line, "contexts:") == 1 || str_starts_with(line, "users:") == 1 {
+            if section.eq("clusters") == 1 && cur_srv.len() > 0 && (target_cluster.len() == 0 || cur_nm.eq(target_cluster) == 1) && server.len() == 0 {
+                server = cur_srv
+                ca_pem = cur_ca
+                ca_file = cur_caf
+            }
+            section = ""
+        } else if section.eq("clusters") == 1 {
+            if str_starts_with(tr, "- ") == 1 {
+                if cur_srv.len() > 0 && (target_cluster.len() == 0 || cur_nm.eq(target_cluster) == 1) && server.len() == 0 {
+                    server = cur_srv
+                    ca_pem = cur_ca
+                    ca_file = cur_caf
+                }
+                cur_srv = ""
+                cur_ca = ""
+                cur_caf = ""
+                cur_nm = ""
+            }
+            let sv = net_yaml_val(line, "server")
+            if sv.len() > 0 {
+                cur_srv = sv
+            }
+            let cad = net_yaml_val(line, "certificate-authority-data")
+            if cad.len() > 0 {
+                cur_ca = bytes_to_str(base64_decode(cad))
+            }
+            let caf = net_yaml_val(line, "certificate-authority")
+            if caf.len() > 0 {
+                cur_caf = caf
+            }
+            let nm = net_yaml_val(line, "name")
+            if nm.len() > 0 {
+                cur_nm = nm
+            }
+        }
+        i = i + 1
+    }
+    if section.eq("clusters") == 1 && cur_srv.len() > 0 && (target_cluster.len() == 0 || cur_nm.eq(target_cluster) == 1) && server.len() == 0 {
+        server = cur_srv
+        ca_pem = cur_ca
+        ca_file = cur_caf
+    }
+    if ca_pem.len() == 0 && ca_file.len() > 0 && fs_lstat_mode(ca_file) >= 0 {
+        ca_pem = fs_read_str(ca_file)
+    }
+    var token = ""
+    var cert_pem = ""
+    var key_pem = ""
+    var cur_tok = ""
+    var cur_cert = ""
+    var cur_key = ""
+    var cur_certf = ""
+    var cur_keyf = ""
+    var cur_unm = ""
+    section = ""
+    i = 0
+    while i < n {
+        let line = str_split_get(yaml, "\n", i)
+        let tr = line.trim()
+        if str_starts_with(line, "users:") == 1 {
+            section = "users"
+        } else if str_starts_with(line, "clusters:") == 1 || str_starts_with(line, "contexts:") == 1 {
+            if section.eq("users") == 1 && (target_user.len() == 0 || cur_unm.eq(target_user) == 1) && token.len() == 0 && cert_pem.len() == 0 {
+                token = cur_tok
+                cert_pem = cur_cert
+                key_pem = cur_key
+                if cert_pem.len() == 0 && cur_certf.len() > 0 && fs_lstat_mode(cur_certf) >= 0 {
+                    cert_pem = fs_read_str(cur_certf)
+                }
+                if key_pem.len() == 0 && cur_keyf.len() > 0 && fs_lstat_mode(cur_keyf) >= 0 {
+                    key_pem = fs_read_str(cur_keyf)
+                }
+            }
+            section = ""
+        } else if section.eq("users") == 1 {
+            if str_starts_with(tr, "- ") == 1 {
+                if (target_user.len() == 0 || cur_unm.eq(target_user) == 1) && token.len() == 0 && cert_pem.len() == 0 && cur_unm.len() > 0 {
+                    token = cur_tok
+                    cert_pem = cur_cert
+                    key_pem = cur_key
+                    if cert_pem.len() == 0 && cur_certf.len() > 0 && fs_lstat_mode(cur_certf) >= 0 {
+                        cert_pem = fs_read_str(cur_certf)
+                    }
+                    if key_pem.len() == 0 && cur_keyf.len() > 0 && fs_lstat_mode(cur_keyf) >= 0 {
+                        key_pem = fs_read_str(cur_keyf)
+                    }
+                }
+                cur_tok = ""
+                cur_cert = ""
+                cur_key = ""
+                cur_certf = ""
+                cur_keyf = ""
+                cur_unm = ""
+            }
+            let tk = net_yaml_val(line, "token")
+            if tk.len() > 0 {
+                cur_tok = tk
+            }
+            let cd = net_yaml_val(line, "client-certificate-data")
+            if cd.len() > 0 {
+                cur_cert = bytes_to_str(base64_decode(cd))
+            }
+            let kd = net_yaml_val(line, "client-key-data")
+            if kd.len() > 0 {
+                cur_key = bytes_to_str(base64_decode(kd))
+            }
+            let cf = net_yaml_val(line, "client-certificate")
+            if cf.len() > 0 {
+                cur_certf = cf
+            }
+            let kf = net_yaml_val(line, "client-key")
+            if kf.len() > 0 {
+                cur_keyf = kf
+            }
+            let nm = net_yaml_val(line, "name")
+            if nm.len() > 0 {
+                cur_unm = nm
+            }
+        }
+        i = i + 1
+    }
+    if section.eq("users") == 1 && (target_user.len() == 0 || cur_unm.eq(target_user) == 1) && token.len() == 0 && cert_pem.len() == 0 {
+        token = cur_tok
+        cert_pem = cur_cert
+        key_pem = cur_key
+        if cert_pem.len() == 0 && cur_certf.len() > 0 && fs_lstat_mode(cur_certf) >= 0 {
+            cert_pem = fs_read_str(cur_certf)
+        }
+        if key_pem.len() == 0 && cur_keyf.len() > 0 && fs_lstat_mode(cur_keyf) >= 0 {
+            key_pem = fs_read_str(cur_keyf)
+        }
+    }
+    var cfg = k8s_parse_server_url(server)
+    cfg.ca_pem = ca_pem
+    cfg.client_cert_pem = cert_pem
+    cfg.client_key_pem = key_pem
+    cfg.bearer_token = token
+    return cfg
+}
+
+pub fn k8s_load_config(explicit_path: Str) -> K8sConfig {
+    var path = explicit_path
+    if path.len() == 0 {
+        let kc = env_get("KUBECONFIG")
+        if kc.len() > 0 {
+            path = str_split_get(kc, ":", 0)
+        } else {
+            let home = env_get("HOME")
+            if home.len() > 0 {
+                path = f"{home}/.kube/config"
+            }
+        }
+    }
+    if path.len() == 0 || fs_lstat_mode(path) < 0 {
+        return k8s_parse_server_url("")
+    }
+    let raw = fs_read_str(path)
+    return k8s_parse_kubeconfig_str(raw)
+}
+
+pub struct K8sHttpResp {
+    pub status: i64,
+    pub body: Str,
+}
+
+fn net_parse_hex_i64(s: Str) -> i64 {
+    let t = s.trim()
+    let b = bytes_from_str(t)
+    let n = bytes_len(b)
+    var val = 0
+    var i = 0
+    while i < n {
+        let c = bytes_get_u8(b, i)
+        if c >= 48 && c <= 57 {
+            val = val * 16 + (c - 48)
+        } else if c >= 97 && c <= 102 {
+            val = val * 16 + (c - 87)
+        } else if c >= 65 && c <= 70 {
+            val = val * 16 + (c - 55)
+        } else {
+            break
+        }
+        i = i + 1
+    }
+    return val
+}
+
+fn net_decode_chunked(raw: Str) -> Str {
+    var out = ""
+    var pos = 0
+    let n = raw.len()
+    while pos < n {
+        let rest = str_slice(raw, pos, n)
+        let crlf = str_index_of(rest, "\r\n")
+        if crlf < 0 {
+            break
+        }
+        let sz = net_parse_hex_i64(str_slice(rest, 0, crlf))
+        pos = pos + crlf + 2
+        if sz <= 0 || pos + sz > n {
+            break
+        }
+        out = f"{out}{str_slice(raw, pos, pos + sz)}"
+        pos = pos + sz + 2
+    }
+    return out
+}
+
+pub fn k8s_http_request(cfg: K8sConfig, method: Str, path: Str, content_type: Str, body: Str) -> K8sHttpResp {
+    if cfg.ok == 0 {
+        return K8sHttpResp { status: 0, body: "invalid kubeconfig" }
+    }
+    let full_path = f"{cfg.base_path}{path}"
+    var auth = ""
+    if cfg.bearer_token.len() > 0 {
+        auth = f"Authorization: Bearer {cfg.bearer_token}\r\n"
+    }
+    var ct = ""
+    if content_type.len() > 0 {
+        ct = f"Content-Type: {content_type}\r\n"
+    }
+    let body_b = bytes_from_str(body)
+    let req = f"{method} {full_path} HTTP/1.1\r\nHost: {cfg.host}:{cfg.port}\r\nUser-Agent: back9/0.2.0\r\nAccept: application/json\r\n{auth}{ct}Content-Length: {bytes_len(body_b)}\r\nConnection: close\r\n\r\n{body}"
+    let req_buf = buf_from_str(req)
+    let rx_buf = buf_new(4096)
+    var is_tls = 0
+    var h = -1
+    if cfg.scheme.eq("https") == 1 {
+        is_tls = 1
+        h = tls_connect(cfg.host, cfg.port, cfg.ca_pem, cfg.client_cert_pem, cfg.client_key_pem, 10000)
+        if h < 0 {
+            let _ = buf_free(req_buf)
+            let _ = buf_free(rx_buf)
+            return K8sHttpResp { status: 0, body: tls_last_error() }
+        }
+        let _ = tls_set_timeout(h, 10000)
+        var off = 0
+        let total = buf_len(req_buf)
+        while off < total {
+            let w = tls_write_buf(h, req_buf, off, total - off)
+            if w <= 0 {
+                break
+            }
+            off = off + w
+        }
+        while true {
+            let r = tls_read_buf(h, rx_buf, 8192)
+            if r <= 0 {
+                break
+            }
+        }
+        let _ = tls_close(h)
+    } else {
+        h = net_tcp_connect(cfg.host, cfg.port, 10000)
+        if h < 0 {
+            let _ = buf_free(req_buf)
+            let _ = buf_free(rx_buf)
+            return K8sHttpResp { status: 0, body: "tcp connect failed" }
+        }
+        let _ = net_tcp_set_timeout(h, 10000)
+        var off = 0
+        let total = buf_len(req_buf)
+        while off < total {
+            let w = net_write_buf(h, req_buf, off, total - off)
+            if w <= 0 {
+                break
+            }
+            off = off + w
+        }
+        while true {
+            let r = net_read_buf(h, rx_buf, 8192)
+            if r <= 0 {
+                break
+            }
+        }
+        let _ = net_close(h)
+    }
+    let raw = buf_to_str(rx_buf, 0, buf_len(rx_buf))
+    let _ = buf_free(req_buf)
+    let _ = buf_free(rx_buf)
+    let hdr_end = str_index_of(raw, "\r\n\r\n")
+    if hdr_end < 0 {
+        return K8sHttpResp { status: 0, body: raw }
+    }
+    let hdrs = str_slice(raw, 0, hdr_end)
+    let first_line = str_split_get(hdrs, "\r\n", 0)
+    let status_tok = str_split_get(first_line, " ", 1)
+    let status = str_to_i64(status_tok, 0)
+    var resp_body = str_slice(raw, hdr_end + 4, raw.len())
+    if hdrs.contains("chunked") == 1 || hdrs.contains("Chunked") == 1 {
+        resp_body = net_decode_chunked(resp_body)
+    }
+    return K8sHttpResp { status: status, body: resp_body }
+}
+
+pub struct K8sWsConn {
+    pub is_tls: i64,
+    pub handle: i64,
+    pub fd: i64,
+    pub rx_buf: i64,
+    pub closed: i64,
+}
+
+fn k8s_ws_write_all(conn: K8sWsConn, data: Bytes) -> i64 {
+    let bh = net_bytes_to_buf(data)
+    let total = buf_len(bh)
+    var off = 0
+    while off < total {
+        var w = -1
+        if conn.is_tls == 1 {
+            w = tls_write_buf(conn.handle, bh, off, total - off)
+        } else {
+            w = net_write_buf(conn.handle, bh, off, total - off)
+        }
+        if w <= 0 {
+            let _ = buf_free(bh)
+            return -1
+        }
+        off = off + w
+    }
+    let _ = buf_free(bh)
+    return total
+}
+
+pub fn k8s_ws_encode_client_frame(opcode: i64, payload: Bytes, mask_seed: i64) -> Bytes {
+    let n = bytes_len(payload)
+    let out = bytes_new()
+    let _ = bytes_push_u8(out, 128 | opcode & 15)
+    if n < 126 {
+        let _ = bytes_push_u8(out, 128 | n)
+    } else if n < 65536 {
+        let _ = bytes_push_u8(out, 128 | 126)
+        let _ = bytes_push_u16_be(out, n)
+    } else {
+        let _ = bytes_push_u8(out, 128 | 127)
+        let _ = bytes_push_u64_be(out, n)
+    }
+    let m0 = mask_seed & 255 ^ 165
+    let m1 = mask_seed >> 8 & 255 ^ 90
+    let m2 = mask_seed >> 16 & 255 ^ 60
+    let m3 = mask_seed >> 24 & 255 ^ 195
+    let _ = bytes_push_u8(out, m0)
+    let _ = bytes_push_u8(out, m1)
+    let _ = bytes_push_u8(out, m2)
+    let _ = bytes_push_u8(out, m3)
+    var i = 0
+    while i < n {
+        let rem = i % 4
+        var mb = m0
+        if rem == 1 {
+            mb = m1
+        } else if rem == 2 {
+            mb = m2
+        } else if rem == 3 {
+            mb = m3
+        }
+        let _ = bytes_push_u8(out, bytes_get_u8(payload, i) ^ mb)
+        i = i + 1
+    }
+    return out
+}
+
+fn net_hash_str(s: Str) -> i64 {
+    let b = bytes_from_str(s)
+    let n = bytes_len(b)
+    var h = 1469598103934665603
+    var i = 0
+    while i < n {
+        h = (h ^ bytes_get_u8(b, i)) * 1099511628211
+        i = i + 1
+    }
+    return h
+}
+
+pub fn k8s_ws_connect(cfg: K8sConfig, path: Str) -> K8sWsConn {
+    if cfg.ok == 0 {
+        return K8sWsConn { is_tls: 0, handle: -1, fd: -1, rx_buf: -1, closed: 1 }
+    }
+    let nonce_raw = bytes_new()
+    let seed = net_hash_str(f"{sys_getpid()}-{path}")
+    let _ = bytes_push_u64_le(nonce_raw, seed)
+    let _ = bytes_push_u64_le(nonce_raw, seed ^ 11400714819323198485)
+    let ws_key = base64_encode(nonce_raw)
+    let expected_accept = base64_encode(crypto_sha1_buf(bytes_from_str(f"{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))
+    let full_path = f"{cfg.base_path}{path}"
+    var auth = ""
+    if cfg.bearer_token.len() > 0 {
+        auth = f"Authorization: Bearer {cfg.bearer_token}\r\n"
+    }
+    let req = f"GET {full_path} HTTP/1.1\r\nHost: {cfg.host}:{cfg.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: v4.channel.k8s.io\r\n{auth}\r\n"
+    var is_tls = 0
+    var h = -1
+    var fd = -1
+    if cfg.scheme.eq("https") == 1 {
+        is_tls = 1
+        h = tls_connect(cfg.host, cfg.port, cfg.ca_pem, cfg.client_cert_pem, cfg.client_key_pem, 10000)
+        if h < 0 {
+            return K8sWsConn { is_tls: 1, handle: -1, fd: -1, rx_buf: -1, closed: 1 }
+        }
+        let _ = tls_set_timeout(h, 5000)
+        fd = tls_fd(h)
+    } else {
+        h = net_tcp_connect(cfg.host, cfg.port, 10000)
+        if h < 0 {
+            return K8sWsConn { is_tls: 0, handle: -1, fd: -1, rx_buf: -1, closed: 1 }
+        }
+        let _ = net_tcp_set_timeout(h, 5000)
+        fd = net_socket_fd(h)
+    }
+    let rx_buf = buf_new(8192)
+    var conn = K8sWsConn { is_tls: is_tls, handle: h, fd: fd, rx_buf: rx_buf, closed: 0 }
+    if k8s_ws_write_all(conn, bytes_from_str(req)) < 0 {
+        let _ = k8s_ws_close(inout conn)
+        return conn
+    }
+    var hdr_end = -1
+    var tries = 0
+    while hdr_end < 0 && tries < 64 {
+        var r = -1
+        if is_tls == 1 {
+            r = tls_read_buf(h, rx_buf, 4096)
+        } else {
+            r = net_read_buf(h, rx_buf, 4096)
+        }
+        if r <= 0 {
+            break
+        }
+        let cur = buf_to_str(rx_buf, 0, buf_len(rx_buf))
+        hdr_end = str_index_of(cur, "\r\n\r\n")
+        tries = tries + 1
+    }
+    if hdr_end < 0 {
+        let _ = k8s_ws_close(inout conn)
+        return conn
+    }
+    let hdr_str = buf_to_str(rx_buf, 0, hdr_end)
+    if hdr_str.contains(" 101 ") == 0 || hdr_str.contains(expected_accept) == 0 {
+        let _ = k8s_ws_close(inout conn)
+        return conn
+    }
+    let _ = net_buf_drop_prefix(rx_buf, hdr_end + 4)
+    if is_tls == 1 {
+        let _ = tls_set_timeout(h, 20)
+    } else {
+        let _ = net_tcp_set_timeout(h, 20)
+    }
+    return conn
+}
+
+pub fn k8s_ws_send_channel(conn: K8sWsConn, channel: i64, payload: Bytes) -> i64 {
+    if conn.closed == 1 || conn.handle < 0 {
+        return -1
+    }
+    let msg = bytes_new()
+    let _ = bytes_push_u8(msg, channel & 255)
+    if bytes_len(payload) > 0 {
+        let _ = bytes_push_bytes(msg, payload)
+    }
+    let frame = k8s_ws_encode_client_frame(2, msg, bytes_len(msg) * 2654435761 + channel)
+    return k8s_ws_write_all(conn, frame)
+}
+
+pub fn k8s_ws_poll_recv(inout conn: K8sWsConn, timeout_ms: i64) -> Bytes {
+    if conn.closed == 1 || conn.handle < 0 {
+        return bytes_new()
+    }
+    if buf_len(conn.rx_buf) < 2 {
+        var ready = 1
+        if conn.fd >= 0 {
+            ready = sys_poll_fd(conn.fd, timeout_ms)
+        }
+        if ready == 1 {
+            var r = -1
+            if conn.is_tls == 1 {
+                r = tls_read_buf(conn.handle, conn.rx_buf, 16384)
+            } else {
+                r = net_read_buf(conn.handle, conn.rx_buf, 16384)
+            }
+            if r == 0 {
+                conn.closed = 1
+                return bytes_new()
+            }
+        }
+    }
+    while buf_len(conn.rx_buf) >= 2 {
+        let b0 = buf_get(conn.rx_buf, 0)
+        let b1 = buf_get(conn.rx_buf, 1)
+        let opcode = b0 & 15
+        let masked = b1 >> 7 & 1
+        var plen = b1 & 127
+        var hdr = 2
+        if plen == 126 {
+            if buf_len(conn.rx_buf) < 4 {
+                break
+            }
+            plen = buf_get(conn.rx_buf, 2) << 8 | buf_get(conn.rx_buf, 3)
+            hdr = 4
+        } else if plen == 127 {
+            if buf_len(conn.rx_buf) < 10 {
+                break
+            }
+            plen = buf_get(conn.rx_buf, 6) << 24 | buf_get(conn.rx_buf, 7) << 16 | buf_get(conn.rx_buf, 8) << 8 | buf_get(conn.rx_buf, 9)
+            hdr = 10
+        }
+        var mask_len = 0
+        if masked == 1 {
+            mask_len = 4
+        }
+        let frame_len = hdr + mask_len + plen
+        if buf_len(conn.rx_buf) < frame_len {
+            var r = -1
+            if conn.is_tls == 1 {
+                r = tls_read_buf(conn.handle, conn.rx_buf, 16384)
+            } else {
+                r = net_read_buf(conn.handle, conn.rx_buf, 16384)
+            }
+            if r <= 0 {
+                break
+            }
+            continue
+        }
+        let payload = net_buf_slice_bytes(conn.rx_buf, hdr + mask_len, plen)
+        if masked == 1 {
+            let m0 = buf_get(conn.rx_buf, hdr)
+            let m1 = buf_get(conn.rx_buf, hdr + 1)
+            let m2 = buf_get(conn.rx_buf, hdr + 2)
+            let m3 = buf_get(conn.rx_buf, hdr + 3)
+            let unmasked = bytes_new()
+            var i = 0
+            while i < plen {
+                let rem = i % 4
+                var mb = m0
+                if rem == 1 {
+                    mb = m1
+                } else if rem == 2 {
+                    mb = m2
+                } else if rem == 3 {
+                    mb = m3
+                }
+                let _ = bytes_push_u8(unmasked, bytes_get_u8(payload, i) ^ mb)
+                i = i + 1
+            }
+            let _ = net_buf_drop_prefix(conn.rx_buf, frame_len)
+            if opcode == 8 {
+                conn.closed = 1
+                return bytes_new()
+            }
+            if opcode == 9 {
+                let _ = k8s_ws_write_all(conn, k8s_ws_encode_client_frame(10, unmasked, 1337))
+                continue
+            }
+            return unmasked
+        }
+        let _ = net_buf_drop_prefix(conn.rx_buf, frame_len)
+        if opcode == 8 {
+            conn.closed = 1
+            return bytes_new()
+        }
+        if opcode == 9 {
+            let _ = k8s_ws_write_all(conn, k8s_ws_encode_client_frame(10, payload, 1337))
+            continue
+        }
+        return payload
+    }
+    return bytes_new()
+}
+
+pub fn k8s_ws_close(inout conn: K8sWsConn) -> i64 {
+    if conn.handle >= 0 {
+        if conn.is_tls == 1 {
+            let _ = tls_close(conn.handle)
+        } else {
+            let _ = net_close(conn.handle)
+        }
+        conn.handle = -1
+    }
+    if conn.rx_buf >= 0 {
+        let _ = buf_free(conn.rx_buf)
+        conn.rx_buf = -1
+    }
+    conn.closed = 1
+    return 0
+}
+
+pub fn k8s_extract_first_container_name(pod_json: Str) -> Str {
+    let idx = str_index_of(pod_json, "\"containers\":[")
+    var search = pod_json
+    if idx >= 0 {
+        search = str_slice(pod_json, idx + 14, pod_json.len())
+    }
+    let nidx = str_index_of(search, "\"name\":\"")
+    if nidx < 0 {
+        return ""
+    }
+    let rest = str_slice(search, nidx + 8, search.len())
+    let qidx = str_index_of(rest, "\"")
+    if qidx <= 0 {
+        return ""
+    }
+    return str_slice(rest, 0, qidx)
+}
+
+pub fn k8s_detect_first_container(cfg: K8sConfig, ns: Str, pod: Str) -> Str {
+    let resp = k8s_http_request(cfg, "GET", f"/api/v1/namespaces/{ns}/pods/{pod}", "", "")
+    if resp.status != 200 {
+        return ""
+    }
+    return k8s_extract_first_container_name(resp.body)
+}
+
+pub fn k8s_attach_ephemeral_stub(cfg: K8sConfig, ns: Str, pod: Str, target_container: Str, image: Str, mode: Str) -> Str {
+    var tgt = target_container
+    if tgt.len() == 0 {
+        tgt = k8s_detect_first_container(cfg, ns, pod)
+    }
+    let ec_name = f"back9-{mode}-{sys_getpid()}"
+    let patch = k8s_build_ephemeral_patch_named(ec_name, tgt, image, mode)
+    let path = f"/api/v1/namespaces/{ns}/pods/{pod}/ephemeralcontainers"
+    let resp = k8s_http_request(cfg, "PATCH", path, "application/strategic-merge-patch+json", patch)
+    if resp.status < 200 || resp.status >= 300 {
+        return ""
+    }
+    var tries = 0
+    while tries < 30 {
+        let st = k8s_http_request(cfg, "GET", f"/api/v1/namespaces/{ns}/pods/{pod}", "", "")
+        if st.status == 200 && st.body.contains(ec_name) == 1 && st.body.contains("\"running\"") == 1 {
+            return ec_name
+        }
+        let _ = sys_poll_fd(-1, 200)
+        tries = tries + 1
+    }
+    return ec_name
+}
+
+pub fn l3_ip_to_str(ip: i64) -> Str {
+    let a = ip >> 24 & 255
+    let b = ip >> 16 & 255
+    let c = ip >> 8 & 255
+    let d = ip & 255
+    return f"{a}.{b}.{c}.{d}"
+}
+
+pub fn l3_str_to_ip(s: Str) -> i64 {
+    if str_split_count(s, ".") != 4 {
+        return 0
+    }
+    let a = str_to_i64(str_split_get(s, ".", 0), 0) & 255
+    let b = str_to_i64(str_split_get(s, ".", 1), 0) & 255
+    let c = str_to_i64(str_split_get(s, ".", 2), 0) & 255
+    let d = str_to_i64(str_split_get(s, ".", 3), 0) & 255
+    return a << 24 | b << 16 | c << 8 | d
+}
+
+pub fn l3_ipv4_checksum(data: Bytes, off: i64, len: i64) -> i64 {
+    var sum = 0
+    var i = 0
+    while i + 1 < len {
+        let word = bytes_get_u8(data, off + i) << 8 | bytes_get_u8(data, off + i + 1)
+        sum = sum + word
+        i = i + 2
+    }
+    if i < len {
+        sum = sum + (bytes_get_u8(data, off + i) << 8)
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 65535) + (sum >> 16)
+    }
+    return (sum ^ 65535) & 65535
+}
+
+pub fn l3_l4_checksum(src_ip: i64, dst_ip: i64, proto: i64, seg: Bytes) -> i64 {
+    let n = bytes_len(seg)
+    var sum = (src_ip >> 16 & 65535) + (src_ip & 65535) + (dst_ip >> 16 & 65535) + (dst_ip & 65535) + (proto & 255) + n
+    var i = 0
+    while i + 1 < n {
+        sum = sum + (bytes_get_u8(seg, i) << 8 | bytes_get_u8(seg, i + 1))
+        i = i + 2
+    }
+    if i < n {
+        sum = sum + (bytes_get_u8(seg, i) << 8)
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 65535) + (sum >> 16)
+    }
+    return (sum ^ 65535) & 65535
+}
+
+pub fn l3_build_ipv4_udp_raw(src_ip: i64, dst_ip: i64, src_port: i64, dst_port: i64, payload: Bytes) -> Bytes {
+    let plen = bytes_len(payload)
+    let udp_len = 8 + plen
+    let total_len = 20 + udp_len
+    let udp = bytes_new()
+    let _ = bytes_push_u16_be(udp, src_port)
+    let _ = bytes_push_u16_be(udp, dst_port)
+    let _ = bytes_push_u16_be(udp, udp_len)
+    let _ = bytes_push_u16_be(udp, 0)
+    if plen > 0 {
+        let _ = bytes_push_bytes(udp, payload)
+    }
+    var ucsum = l3_l4_checksum(src_ip, dst_ip, 17, udp)
+    if ucsum == 0 {
+        ucsum = 65535
+    }
+    let ip = bytes_new()
+    let _ = bytes_push_u8(ip, 69)
+    let _ = bytes_push_u8(ip, 0)
+    let _ = bytes_push_u16_be(ip, total_len)
+    let _ = bytes_push_u16_be(ip, 0)
+    let _ = bytes_push_u16_be(ip, 16384)
+    let _ = bytes_push_u8(ip, 64)
+    let _ = bytes_push_u8(ip, 17)
+    let _ = bytes_push_u16_be(ip, 0)
+    let _ = bytes_push_u32_be(ip, src_ip)
+    let _ = bytes_push_u32_be(ip, dst_ip)
+    let icsum = l3_ipv4_checksum(ip, 0, 20)
+    let out = bytes_new()
+    let _ = bytes_push_bytes(out, bytes_slice(ip, 0, 10))
+    let _ = bytes_push_u16_be(out, icsum)
+    let _ = bytes_push_bytes(out, bytes_slice(ip, 12, 20))
+    let _ = bytes_push_bytes(out, bytes_slice(udp, 0, 6))
+    let _ = bytes_push_u16_be(out, ucsum)
+    if plen > 0 {
+        let _ = bytes_push_bytes(out, payload)
+    }
+    return out
+}
+
+pub struct TcpSegMeta {
+    pub src_ip: i64,
+    pub dst_ip: i64,
+    pub src_port: i64,
+    pub dst_port: i64,
+    pub seq: i64,
+    pub ack: i64,
+    pub flags: i64,
+}
+
+pub fn l3_build_ipv4_tcp_raw(meta: TcpSegMeta, payload: Bytes) -> Bytes {
+    let plen = bytes_len(payload)
+    let tcp_len = 20 + plen
+    let total_len = 20 + tcp_len
+    let tcp = bytes_new()
+    let _ = bytes_push_u16_be(tcp, meta.src_port)
+    let _ = bytes_push_u16_be(tcp, meta.dst_port)
+    let _ = bytes_push_u32_be(tcp, meta.seq & 4294967295)
+    let _ = bytes_push_u32_be(tcp, meta.ack & 4294967295)
+    let _ = bytes_push_u8(tcp, 80)
+    let _ = bytes_push_u8(tcp, meta.flags & 255)
+    let _ = bytes_push_u16_be(tcp, 65535)
+    let _ = bytes_push_u16_be(tcp, 0)
+    let _ = bytes_push_u16_be(tcp, 0)
+    if plen > 0 {
+        let _ = bytes_push_bytes(tcp, payload)
+    }
+    let tcsum = l3_l4_checksum(meta.src_ip, meta.dst_ip, 6, tcp)
+    let ip = bytes_new()
+    let _ = bytes_push_u8(ip, 69)
+    let _ = bytes_push_u8(ip, 0)
+    let _ = bytes_push_u16_be(ip, total_len)
+    let _ = bytes_push_u16_be(ip, 0)
+    let _ = bytes_push_u16_be(ip, 16384)
+    let _ = bytes_push_u8(ip, 64)
+    let _ = bytes_push_u8(ip, 6)
+    let _ = bytes_push_u16_be(ip, 0)
+    let _ = bytes_push_u32_be(ip, meta.src_ip)
+    let _ = bytes_push_u32_be(ip, meta.dst_ip)
+    let icsum = l3_ipv4_checksum(ip, 0, 20)
+    let out = bytes_new()
+    let _ = bytes_push_bytes(out, bytes_slice(ip, 0, 10))
+    let _ = bytes_push_u16_be(out, icsum)
+    let _ = bytes_push_bytes(out, bytes_slice(ip, 12, 20))
+    let _ = bytes_push_bytes(out, bytes_slice(tcp, 0, 16))
+    let _ = bytes_push_u16_be(out, tcsum)
+    let _ = bytes_push_u16_be(out, 0)
+    if plen > 0 {
+        let _ = bytes_push_bytes(out, payload)
+    }
+    return out
+}
+
+fn net_detect_dns_upstream() -> Str {
+    if fs_lstat_mode("/etc/resolv.conf") >= 0 {
+        let raw = fs_read_str("/etc/resolv.conf")
+        let n = str_split_count(raw, "\n")
+        var i = 0
+        while i < n {
+            let line = str_split_get(raw, "\n", i).trim()
+            if str_starts_with(line, "nameserver ") == 1 {
+                let ip = str_slice(line, 11, line.len()).trim()
+                if str_split_count(ip, ".") == 4 && ip.eq("10.200.0.1") == 0 {
+                    return ip
+                }
+            }
+            i = i + 1
+        }
+    }
+    return "1.1.1.1"
+}
+
+pub struct NetEgressEngine {
+    pub dns_upstream: Str,
+    pub dns_virtual_ip: i64,
+    pub udp_keys: Vec<i64>,
+    pub udp_sock: Map<i64, i64>,
+    pub udp_cli_ip: Map<i64, i64>,
+    pub udp_cli_port: Map<i64, i64>,
+    pub udp_dst_ip: Map<i64, i64>,
+    pub udp_dst_port: Map<i64, i64>,
+    pub tcp_keys: Vec<i64>,
+    pub tcp_sock: Map<i64, i64>,
+    pub tcp_fd: Map<i64, i64>,
+    pub tcp_cli_ip: Map<i64, i64>,
+    pub tcp_cli_port: Map<i64, i64>,
+    pub tcp_dst_ip: Map<i64, i64>,
+    pub tcp_dst_port: Map<i64, i64>,
+    pub tcp_cseq: Map<i64, i64>,
+    pub tcp_sseq: Map<i64, i64>,
+    pub next_seq: i64,
+    pub poll_cursor: i64,
+    pub scratch_buf: i64,
+}
+
+pub fn net_egress_new(dns_virtual_ip: Str) -> NetEgressEngine {
+    return NetEgressEngine { dns_upstream: net_detect_dns_upstream(), dns_virtual_ip: l3_str_to_ip(dns_virtual_ip), udp_keys: vec_new(), udp_sock: map_new(), udp_cli_ip: map_new(), udp_cli_port: map_new(), udp_dst_ip: map_new(), udp_dst_port: map_new(), tcp_keys: vec_new(), tcp_sock: map_new(), tcp_fd: map_new(), tcp_cli_ip: map_new(), tcp_cli_port: map_new(), tcp_dst_ip: map_new(), tcp_dst_port: map_new(), tcp_cseq: map_new(), tcp_sseq: map_new(), next_seq: 1000000, poll_cursor: 0, scratch_buf: buf_new(4096) }
+}
+
+fn net_flow_key(proto: i64, cli_port: i64, dst_ip: i64, dst_port: i64) -> i64 {
+    return net_hash_str(f"{proto}:{cli_port}:{dst_ip}:{dst_port}")
+}
+
+fn net_egress_cleanup_tcp(inout eng: NetEgressEngine, key: i64) -> i64 {
+    let sock = map_get(eng.tcp_sock, key, -1)
+    if sock >= 0 {
+        let _ = net_close(sock)
+    }
+    let _ = map_del(eng.tcp_sock, key)
+    let _ = map_del(eng.tcp_fd, key)
+    let _ = map_del(eng.tcp_cli_ip, key)
+    let _ = map_del(eng.tcp_cli_port, key)
+    let _ = map_del(eng.tcp_dst_ip, key)
+    let _ = map_del(eng.tcp_dst_port, key)
+    let _ = map_del(eng.tcp_cseq, key)
+    let _ = map_del(eng.tcp_sseq, key)
+    return 0
+}
+
+pub fn net_egress_handle_packet(inout eng: NetEgressEngine, pkt: Bytes) -> Bytes
+    needs { SysRaw }
+{
+    let n = bytes_len(pkt)
+    if n < 20 {
+        return bytes_new()
+    }
+    let ver = bytes_get_u8(pkt, 0) >> 4 & 15
+    let ihl = (bytes_get_u8(pkt, 0) & 15) * 4
+    if ver != 4 || ihl < 20 || ihl > n {
+        return bytes_new()
+    }
+    let proto = bytes_get_u8(pkt, 9)
+    let src_ip = bytes_read_u32_be(pkt, 12)
+    let dst_ip = bytes_read_u32_be(pkt, 16)
+    if proto == 17 {
+        if ihl + 8 > n {
+            return bytes_new()
+        }
+        let sport = bytes_read_u16_be(pkt, ihl)
+        let dport = bytes_read_u16_be(pkt, ihl + 2)
+        let ulen = bytes_read_u16_be(pkt, ihl + 4)
+        if ulen < 8 || ihl + ulen > n {
+            return bytes_new()
+        }
+        let payload = bytes_slice(pkt, ihl + 8, ihl + ulen)
+        var target_ip = l3_ip_to_str(dst_ip)
+        if dst_ip == eng.dns_virtual_ip && dport == 53 {
+            target_ip = eng.dns_upstream
+        }
+        let key = net_flow_key(17, sport, dst_ip, dport)
+        var sock = map_get(eng.udp_sock, key, -1)
+        if sock < 0 {
+            sock = net_udp_socket(0)
+            if sock < 0 {
+                return bytes_new()
+            }
+            let _ = map_set(eng.udp_sock, key, sock)
+            let _ = map_set(eng.udp_cli_ip, key, src_ip)
+            let _ = map_set(eng.udp_cli_port, key, sport)
+            let _ = map_set(eng.udp_dst_ip, key, dst_ip)
+            let _ = map_set(eng.udp_dst_port, key, dport)
+            let _ = vec_push(eng.udp_keys, key)
+        }
+        let bh = net_bytes_to_buf(payload)
+        let _ = net_udp_send_to(sock, target_ip, dport, bh, 0, buf_len(bh))
+        let _ = buf_free(bh)
+        return bytes_new()
+    }
+    if proto == 6 {
+        if ihl + 20 > n {
+            return bytes_new()
+        }
+        let sport = bytes_read_u16_be(pkt, ihl)
+        let dport = bytes_read_u16_be(pkt, ihl + 2)
+        let seq = bytes_read_u32_be(pkt, ihl + 4)
+        let doff = (bytes_get_u8(pkt, ihl + 12) >> 4 & 15) * 4
+        let flags = bytes_get_u8(pkt, ihl + 13)
+        if doff < 20 || ihl + doff > n {
+            return bytes_new()
+        }
+        let key = net_flow_key(6, sport, dst_ip, dport)
+        let is_syn = flags & 2 != 0 && flags & 16 == 0
+        let is_rst = flags & 4 != 0
+        let is_fin = flags & 1 != 0
+        if is_rst {
+            let _ = net_egress_cleanup_tcp(inout eng, key)
+            return bytes_new()
+        }
+        if is_syn {
+            let _ = net_egress_cleanup_tcp(inout eng, key)
+            var target_ip = l3_ip_to_str(dst_ip)
+            if dst_ip == eng.dns_virtual_ip && dport == 53 {
+                target_ip = eng.dns_upstream
+            }
+            let sock = net_tcp_connect(target_ip, dport, 3000)
+            if sock < 0 {
+                return l3_build_ipv4_tcp_raw(TcpSegMeta { src_ip: dst_ip, dst_ip: src_ip, src_port: dport, dst_port: sport, seq: 0, ack: seq + 1 & 4294967295, flags: 20 }, bytes_new())
+            }
+            let sfd = net_socket_fd(sock)
+            trusted {
+                let _ = fd_set_nonblocking(sfd, 1)
+            }
+            let sseq = eng.next_seq
+            eng.next_seq = eng.next_seq + 65536
+            let cseq = seq + 1 & 4294967295
+            let _ = map_set(eng.tcp_sock, key, sock)
+            let _ = map_set(eng.tcp_fd, key, sfd)
+            let _ = map_set(eng.tcp_cli_ip, key, src_ip)
+            let _ = map_set(eng.tcp_cli_port, key, sport)
+            let _ = map_set(eng.tcp_dst_ip, key, dst_ip)
+            let _ = map_set(eng.tcp_dst_port, key, dport)
+            let _ = map_set(eng.tcp_cseq, key, cseq)
+            let _ = map_set(eng.tcp_sseq, key, sseq + 1 & 4294967295)
+            let _ = vec_push(eng.tcp_keys, key)
+            return l3_build_ipv4_tcp_raw(TcpSegMeta { src_ip: dst_ip, dst_ip: src_ip, src_port: dport, dst_port: sport, seq: sseq, ack: cseq, flags: 18 }, bytes_new())
+        }
+        let sock = map_get(eng.tcp_sock, key, -1)
+        if sock < 0 {
+            return bytes_new()
+        }
+        let sfd = map_get(eng.tcp_fd, key, -1)
+        var cseq = map_get(eng.tcp_cseq, key, seq)
+        let sseq = map_get(eng.tcp_sseq, key, 1)
+        let total_ip = bytes_read_u16_be(pkt, 2)
+        var data_end = n
+        if total_ip < data_end {
+            data_end = total_ip
+        }
+        let plen = data_end - (ihl + doff)
+        if plen > 0 {
+            let payload = bytes_slice(pkt, ihl + doff, data_end)
+            trusted {
+                let _ = fd_write_all(sfd, payload)
+            }
+            cseq = seq + plen & 4294967295
+            let _ = map_set(eng.tcp_cseq, key, cseq)
+            if is_fin {
+                cseq = cseq + 1 & 4294967295
+                let _ = net_egress_cleanup_tcp(inout eng, key)
+                return l3_build_ipv4_tcp_raw(TcpSegMeta { src_ip: dst_ip, dst_ip: src_ip, src_port: dport, dst_port: sport, seq: sseq, ack: cseq, flags: 17 }, bytes_new())
+            }
+            return l3_build_ipv4_tcp_raw(TcpSegMeta { src_ip: dst_ip, dst_ip: src_ip, src_port: dport, dst_port: sport, seq: sseq, ack: cseq, flags: 16 }, bytes_new())
+        }
+        if is_fin {
+            cseq = seq + 1 & 4294967295
+            let _ = net_egress_cleanup_tcp(inout eng, key)
+            return l3_build_ipv4_tcp_raw(TcpSegMeta { src_ip: dst_ip, dst_ip: src_ip, src_port: dport, dst_port: sport, seq: sseq, ack: cseq, flags: 17 }, bytes_new())
+        }
+    }
+    return bytes_new()
+}
+
+pub fn net_egress_poll_one(inout eng: NetEgressEngine) -> Bytes
+    needs { SysRaw }
+{
+    let un = vec_len(eng.udp_keys)
+    var i = 0
+    while i < un {
+        let key = vec_get(eng.udp_keys, i)
+        let sock = map_get(eng.udp_sock, key, -1)
+        if sock >= 0 {
+            let _ = buf_clear(eng.scratch_buf)
+            let r = net_udp_recv(sock, eng.scratch_buf, 2048, 0)
+            if r > 0 {
+                let payload = net_buf_slice_bytes(eng.scratch_buf, 0, r)
+                let cli_ip = map_get(eng.udp_cli_ip, key, 0)
+                let cli_port = map_get(eng.udp_cli_port, key, 0)
+                let dst_ip = map_get(eng.udp_dst_ip, key, 0)
+                let dst_port = map_get(eng.udp_dst_port, key, 0)
+                return l3_build_ipv4_udp_raw(dst_ip, cli_ip, dst_port, cli_port, payload)
+            }
+        }
+        i = i + 1
+    }
+    let tn = vec_len(eng.tcp_keys)
+    if tn > 0 {
+        var checked = 0
+        while checked < tn {
+            let idx = (eng.poll_cursor + checked) % tn
+            let key = vec_get(eng.tcp_keys, idx)
+            let sfd = map_get(eng.tcp_fd, key, -1)
+            if sfd >= 0 {
+                var chunk = bytes_new()
+                trusted {
+                    chunk = fd_read(sfd, 1300)
+                }
+                let cli_ip = map_get(eng.tcp_cli_ip, key, 0)
+                let cli_port = map_get(eng.tcp_cli_port, key, 0)
+                let dst_ip = map_get(eng.tcp_dst_ip, key, 0)
+                let dst_port = map_get(eng.tcp_dst_port, key, 0)
+                let cseq = map_get(eng.tcp_cseq, key, 0)
+                let sseq = map_get(eng.tcp_sseq, key, 0)
+                if bytes_len(chunk) > 0 {
+                    let next_sseq = sseq + bytes_len(chunk) & 4294967295
+                    let _ = map_set(eng.tcp_sseq, key, next_sseq)
+                    eng.poll_cursor = (idx + 1) % tn
+                    return l3_build_ipv4_tcp_raw(TcpSegMeta { src_ip: dst_ip, dst_ip: cli_ip, src_port: dst_port, dst_port: cli_port, seq: sseq, ack: cseq, flags: 24 }, chunk)
+                } else {
+                    let e = sys_last_errno()
+                    if e != 11 && e != 35 {
+                        let _ = net_egress_cleanup_tcp(inout eng, key)
+                        eng.poll_cursor = (idx + 1) % tn
+                        return l3_build_ipv4_tcp_raw(TcpSegMeta { src_ip: dst_ip, dst_ip: cli_ip, src_port: dst_port, dst_port: cli_port, seq: sseq, ack: cseq, flags: 17 }, bytes_new())
+                    }
+                }
+            }
+            checked = checked + 1
+        }
+    }
+    return bytes_new()
+}
+
+pub fn net_egress_close_all(inout eng: NetEgressEngine) -> i64 {
+    var i = 0
+    while i < vec_len(eng.udp_keys) {
+        let key = vec_get(eng.udp_keys, i)
+        let sock = map_get(eng.udp_sock, key, -1)
+        if sock >= 0 {
+            let _ = net_close(sock)
+            let _ = map_del(eng.udp_sock, key)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < vec_len(eng.tcp_keys) {
+        let key = vec_get(eng.tcp_keys, i)
+        let _ = net_egress_cleanup_tcp(inout eng, key)
+        i = i + 1
+    }
+    if eng.scratch_buf >= 0 {
+        let _ = buf_free(eng.scratch_buf)
+        eng.scratch_buf = -1
+    }
+    return 0
+}
+
 test "back9_net_l3_udp_ws_and_k8s_patch" {
     let pkt = back9_build_verified_udp(41000, 53, "A:service.default.svc")
     assert_eq(l3_verify_ipv4(pkt), 1)
@@ -38,4 +1303,20 @@ test "back9_net_l3_udp_ws_and_k8s_patch" {
     let patch = back9_wedge_k8s_patch("app", "ghcr.io/back9/stub:latest", "wedge")
     assert_contains(patch, "\"targetContainerName\":\"app\"")
     assert_contains(patch, "\"ephemeralContainers\"")
+    let sample_kc = "apiVersion: v1\ncurrent-context: prod\nclusters:\n- name: c1\n  cluster:\n    server: https://k8s.example.com:6443\ncontexts:\n- name: prod\n  context:\n    cluster: c1\n    user: u1\nusers:\n- name: u1\n  user:\n    token: secret-tok-123\n"
+    let cfg = k8s_parse_kubeconfig_str(sample_kc)
+    assert_eq(cfg.ok, 1)
+    assert_str_eq(cfg.host, "k8s.example.com")
+    assert_eq(cfg.port, 6443)
+    assert_str_eq(cfg.bearer_token, "secret-tok-123")
+    let raw_udp = l3_build_ipv4_udp_raw(l3_str_to_ip("10.200.0.2"), l3_str_to_ip("10.200.0.1"), 45000, 53, bytes_from_str("hello"))
+    assert_eq(l3_verify_ipv4(raw_udp), 1)
+    assert_eq(l3_udp_dst_port(raw_udp), 53)
+    let raw_tcp = l3_build_ipv4_tcp_raw(TcpSegMeta { src_ip: l3_str_to_ip("10.200.0.2"), dst_ip: l3_str_to_ip("127.0.0.1"), src_port: 45001, dst_port: 8080, seq: 100, ack: 0, flags: 2 }, bytes_new())
+    assert_eq(bytes_len(raw_tcp), 40)
+    assert_eq(l3_ipv4_checksum(raw_tcp, 0, 20), 0)
+    assert_eq(l3_l4_checksum(l3_str_to_ip("10.200.0.2"), l3_str_to_ip("127.0.0.1"), 6, bytes_slice(raw_tcp, 20, 40)), 0)
+    let ws_frame = k8s_ws_encode_client_frame(2, bytes_from_str("abc"), 42)
+    assert_eq(bytes_get_u8(ws_frame, 0), 130)
+    assert_eq(bytes_get_u8(ws_frame, 1), 131)
 }

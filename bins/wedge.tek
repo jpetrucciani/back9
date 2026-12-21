@@ -1,11 +1,672 @@
-//! wedge — Hot-Inject `/nix/store` into scratch/distroless Pods.
+//! wedge — Hot-Inject `/nix/store` & `tekbox` into Kubernetes Pods or bare Linux SSH hosts.
 //!
 //! Usage:
-//!   wedge [--local] [--store <dir>] [--closure <paths-or-installable>] [--container <c>] -- <cmd...>
-//!   wedge <ns>/<pod> [--container <c>] -- <nix-installable> -- <cmd...>
+//!   wedge k8s://<ns>/<pod> [-p <pkg,...>] [-N <nix-expr-or-file>] [--no-tekbox] [-- <cmd...>]
+//!   wedge [ssh://]<user@host> [-p <pkg,...>] [-N <nix-expr-or-file>] [--no-tekbox] [-- <cmd...>]
+//!   wedge --stub <back9-stub> [-p <pkg,...>] [-N <nix-expr-or-file>] [--tier3] [-- <cmd...>]
+//!   wedge --local [--store <dir>] [--closure <spec>] [--container <c>] -- <cmd...>
+import std::bytes
+import std::fs
+import std::sys_raw
 import back9_mux
 import back9_9p
 import back9_net
+
+fn wedge_collect_passthrough_argv() -> StrVec {
+    let out = svec_new()
+    let argc = cli_arg_count()
+    var i = 0
+    var seen = 0
+    while i < argc {
+        let a = cli_arg(i)
+        if seen == 1 {
+            let _ = svec_push(out, a)
+        } else if a.eq("--") == 1 {
+            seen = 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn wedge_run_capture(bin: Str, args: StrVec) -> Str
+    needs { SysRaw }
+{
+    var h = -1
+    trusted {
+        h = proc_spawn(bin, args, "", svec_new())
+    }
+    if h < 0 {
+        return ""
+    }
+    let out_b = bytes_new()
+    trusted {
+        let ofd = proc_stdout_fd(h)
+        let _ = proc_close_stdin(h)
+        while true {
+            let c = fd_read(ofd, 8192)
+            if bytes_len(c) == 0 {
+                break
+            }
+            let _ = bytes_push_bytes(out_b, c)
+        }
+    }
+    let rc = proc_wait(h)
+    if rc != 0 {
+        return ""
+    }
+    return bytes_to_str(out_b).trim()
+}
+
+fn wedge_find_in_path(cmd: Str) -> Str {
+    if cmd.len() == 0 || str_index_of(cmd, "/") >= 0 {
+        return cmd
+    }
+    let path_env = env_get("PATH")
+    let n = str_split_count(path_env, ":")
+    var i = 0
+    while i < n {
+        let dir = str_split_get(path_env, ":", i)
+        if dir.len() > 0 {
+            let cand = f"{dir}/{cmd}"
+            if fs_lstat_mode(cand) >= 0 {
+                return cand
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn wedge_store_basename(store_dir: Str, raw_path: Str) -> Str {
+    var item = raw_path.trim()
+    if item.len() == 0 {
+        return ""
+    }
+    if store_dir.len() > 0 {
+        let pfx = f"{store_dir}/"
+        if str_starts_with(item, pfx) == 1 {
+            item = str_slice(item, pfx.len(), item.len())
+        }
+    }
+    if str_starts_with(item, "/nix/store/") == 1 {
+        item = str_slice(item, 11, item.len())
+    }
+    let slash = str_index_of(item, "/")
+    if slash > 0 {
+        item = str_slice(item, 0, slash)
+    }
+    return item
+}
+
+fn wedge_csv_append_unique(csv: Str, entry: Str) -> Str {
+    if entry.len() == 0 {
+        return csv
+    }
+    if csv.len() == 0 {
+        return entry
+    }
+    let n = str_split_count(csv, ",")
+    var i = 0
+    while i < n {
+        if str_split_get(csv, ",", i).eq(entry) == 1 {
+            return csv
+        }
+        i = i + 1
+    }
+    return f"{csv},{entry}"
+}
+
+fn wedge_expand_store_path(store_dir: Str, path_in: Str, cur_csv: Str) -> Str
+    needs { SysRaw }
+{
+    var out = cur_csv
+    var resolved = ""
+    trusted {
+        resolved = sys_nix_closure(path_in)
+    }
+    if resolved.len() > 0 {
+        let n = str_split_count(resolved, ",")
+        var i = 0
+        while i < n {
+            let bn = wedge_store_basename(store_dir, str_split_get(resolved, ",", i))
+            out = wedge_csv_append_unique(out, bn)
+            i = i + 1
+        }
+        return out
+    }
+    let bn = wedge_store_basename(store_dir, path_in)
+    return wedge_csv_append_unique(out, bn)
+}
+
+fn wedge_resolve_nix_expr(store_dir: Str, nix_spec: Str, cur_csv: Str) -> Str
+    needs { SysRaw }
+{
+    if nix_spec.len() == 0 {
+        return cur_csv
+    }
+    var raw_expr = nix_spec.trim()
+    if fs_lstat_mode(raw_expr) >= 0 {
+        let rp = fs_realpath(raw_expr)
+        if rp.len() > 0 {
+            raw_expr = f"import {rp}"
+        }
+    }
+    let eval_expr = f"let pkgs = import <nixpkgs> {{}}; raw = ({raw_expr}); val = if builtins.isFunction raw then (if builtins.functionArgs raw == {{}} then raw pkgs else raw {{ inherit pkgs; }}) else raw; in if builtins.isList val then val else [ val ]"
+    let args = svec_new()
+    let _ = svec_push(args, "--no-out-link")
+    let _ = svec_push(args, "-E")
+    let _ = svec_push(args, eval_expr)
+    let built = wedge_run_capture("nix-build", args)
+    if built.len() == 0 {
+        let _ = eprint_str(f"wedge error: nix-build failed for --nix expression `{nix_spec}`")
+        return cur_csv
+    }
+    var out = cur_csv
+    let lines = str_split_count(built, "\n")
+    var i = 0
+    while i < lines {
+        let p = str_split_get(built, "\n", i).trim()
+        if p.len() > 0 {
+            out = wedge_expand_store_path(store_dir, p, out)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn wedge_resolve_pkg_item(store_dir: Str, raw_item: Str, cur_csv: Str) -> Str
+    needs { SysRaw }
+{
+    let item = raw_item.trim()
+    if item.len() == 0 {
+        return cur_csv
+    }
+    if item.contains("#") == 1 {
+        let nargs = svec_new()
+        let _ = svec_push(nargs, "build")
+        let _ = svec_push(nargs, "--no-link")
+        let _ = svec_push(nargs, "--print-out-paths")
+        let _ = svec_push(nargs, item)
+        let built = wedge_run_capture("nix", nargs)
+        var out = cur_csv
+        let lines = str_split_count(built, "\n")
+        var i = 0
+        while i < lines {
+            let p = str_split_get(built, "\n", i).trim()
+            if p.len() > 0 {
+                out = wedge_expand_store_path(store_dir, p, out)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if str_starts_with(item, "/") == 1 || str_starts_with(item, "./") == 1 || str_starts_with(item, "../") == 1 {
+        var rp = item
+        if fs_lstat_mode(item) >= 0 {
+            let real = fs_realpath(item)
+            if real.len() > 0 {
+                rp = real
+            }
+        }
+        let bn = wedge_store_basename(store_dir, rp)
+        if store_dir.len() > 0 && str_starts_with(rp, f"{store_dir}/") == 1 {
+            return wedge_expand_store_path(store_dir, f"{store_dir}/{bn}", cur_csv)
+        }
+        return wedge_expand_store_path(store_dir, rp, cur_csv)
+    }
+    if store_dir.len() > 0 && fs_lstat_mode(f"{store_dir}/{item}") >= 0 {
+        if store_dir.eq("/nix/store") == 1 {
+            return wedge_expand_store_path(store_dir, f"/nix/store/{item}", cur_csv)
+        }
+        return wedge_csv_append_unique(cur_csv, item)
+    }
+    let found = wedge_find_in_path(item)
+    if found.len() > 0 {
+        let real = fs_realpath(found)
+        if real.len() > 0 && str_starts_with(real, "/nix/store/") == 1 {
+            let bn = wedge_store_basename("/nix/store", real)
+            return wedge_expand_store_path(store_dir, f"/nix/store/{bn}", cur_csv)
+        }
+    }
+    return wedge_expand_store_path(store_dir, item, cur_csv)
+}
+
+fn wedge_resolve_all_closures(store_dir: Str, pkg_spec: Str, closure_spec: Str, nix_spec: Str, cmd: Str) -> Str
+    needs { SysRaw }
+{
+    var csv = ""
+    if pkg_spec.len() > 0 {
+        let n = str_split_count(pkg_spec, ",")
+        var i = 0
+        while i < n {
+            csv = wedge_resolve_pkg_item(store_dir, str_split_get(pkg_spec, ",", i), csv)
+            i = i + 1
+        }
+    }
+    if closure_spec.len() > 0 {
+        let n = str_split_count(closure_spec, ",")
+        var i = 0
+        while i < n {
+            csv = wedge_resolve_pkg_item(store_dir, str_split_get(closure_spec, ",", i), csv)
+            i = i + 1
+        }
+    }
+    if nix_spec.len() > 0 {
+        csv = wedge_resolve_nix_expr(store_dir, nix_spec, csv)
+    }
+    if csv.len() == 0 && cmd.len() > 0 && cmd.eq("tekbox") == 0 && cmd.eq("sh") == 0 && str_starts_with(cmd, "/bin/") == 0 && str_starts_with(cmd, "/usr/") == 0 {
+        let found = wedge_find_in_path(cmd)
+        if found.len() > 0 {
+            let real = fs_realpath(found)
+            if real.len() > 0 && str_starts_with(real, "/nix/store/") == 1 {
+                let bn = wedge_store_basename("/nix/store", real)
+                csv = wedge_expand_store_path(store_dir, f"/nix/store/{bn}", csv)
+            }
+        }
+    }
+    return csv
+}
+
+fn wedge_default_target_arch() -> Str
+    needs { SysRaw }
+{
+    let args = svec_new()
+    let _ = svec_push(args, "-m")
+    let m = wedge_run_capture("uname", args)
+    if m.eq("aarch64") == 1 || m.eq("arm64") == 1 {
+        let sargs = svec_new()
+        let _ = svec_push(sargs, "-s")
+        let os = wedge_run_capture("uname", sargs)
+        if os.eq("Linux") == 1 {
+            return "aarch64-linux"
+        }
+    }
+    return "x86_64-linux"
+}
+
+fn wedge_ensure_tekbox(explicit_bin: Str, target_arch: Str) -> Str
+    needs { SysRaw }
+{
+    if explicit_bin.len() > 0 && fs_lstat_mode(explicit_bin) >= 0 {
+        return explicit_bin
+    }
+    let env_tb = env_get("BACK9_TEKBOX_BIN")
+    if env_tb.len() > 0 && fs_lstat_mode(env_tb) >= 0 {
+        return env_tb
+    }
+    let sargs = svec_new()
+    let _ = svec_push(sargs, "-s")
+    let host_os = wedge_run_capture("uname", sargs)
+    if host_os.eq("Linux") == 1 {
+        let local_tb = wedge_find_in_path("tekbox")
+        if local_tb.len() > 0 {
+            let real = fs_realpath(local_tb)
+            if real.len() > 0 && fs_lstat_mode(real) >= 0 {
+                return real
+            }
+            return local_tb
+        }
+    }
+    let home = env_get("HOME")
+    if home.len() == 0 {
+        return ""
+    }
+    let cache_dir = f"{home}/.cache/back9"
+    let cache_bin = f"{cache_dir}/tekbox-{target_arch}"
+    if fs_lstat_mode(cache_bin) >= 0 {
+        return cache_bin
+    }
+    let _ = fs_mkdir_all(cache_dir)
+    let sh_args = svec_new()
+    let _ = svec_push(sh_args, "-c")
+    let dl_script = f"set -eu; ver=$(curl -fsSL https://static.g7c.us/tekbox/latest); t=\"{cache_bin}.tmp.$$\"; h=\"{cache_bin}.sha.$$\"; trap 'rm -f \"$t\" \"$h\"' EXIT; curl -fsSL \"https://static.g7c.us/tekbox/$ver/bin/{target_arch}/tekbox\" -o \"$t\"; curl -fsSL \"https://static.g7c.us/tekbox/$ver/bin/{target_arch}/tekbox.sha256\" -o \"$h\"; want=$(awk '{{print $1}}' \"$h\"); if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum \"$t\" | awk '{{print $1}}'); else got=$(shasum -a 256 \"$t\" | awk '{{print $1}}'); fi; [ -n \"$want\" ] && [ \"$want\" = \"$got\" ]; chmod +x \"$t\"; mv \"$t\" \"{cache_bin}\"; rm -f \"$h\"; trap - EXIT"
+    let _ = svec_push(sh_args, dl_script)
+    var dh = -1
+    trusted {
+        dh = proc_spawn("/bin/sh", sh_args, "", svec_new())
+    }
+    if dh >= 0 {
+        let rc = proc_wait(dh)
+        if rc == 0 && fs_lstat_mode(cache_bin) >= 0 {
+            return cache_bin
+        }
+    }
+    return ""
+}
+
+struct WedgeSession {
+    store_dir: Str,
+    allowed_csv: Str,
+    tekbox_bin: Str,
+    cmd: Str,
+    cmd_args: StrVec,
+    use_pty: i64,
+}
+
+fn wedge_run_proc_mux(proc_h: i64, sess: WedgeSession) -> i64
+    needs { SysRaw }
+{
+    let store_dir = sess.store_dir
+    let allowed_csv = sess.allowed_csv
+    let tekbox_bin = sess.tekbox_bin
+    let cmd = sess.cmd
+    let cmd_args = sess.cmd_args
+    let use_pty = sess.use_pty
+    let _ = sys_install_signals()
+    var wfd = -1
+    var rfd = -1
+    var efd = -1
+    trusted {
+        wfd = proc_stdin_fd(proc_h)
+        rfd = proc_stdout_fd(proc_h)
+        efd = proc_stderr_fd(proc_h)
+        let _ = fd_set_nonblocking(efd, 1)
+    }
+    if wfd < 0 || rfd < 0 {
+        let _ = eprint_str("wedge error: invalid stub pipe descriptors")
+        return 1
+    }
+    var rows = 24
+    var cols = 80
+    if use_pty == 1 {
+        let tr = sys_tty_rows()
+        let tc = sys_tty_cols()
+        if tr > 0 {
+            rows = tr
+        }
+        if tc > 0 {
+            cols = tc
+        }
+    }
+    let exec_req = mux_ctl_encode_exec_req(use_pty, rows, cols, cmd, cmd_args)
+    if mux_wire_write(wfd, 0, mux_kind_control(), 0, exec_req) < 0 {
+        let _ = eprint_str("wedge error: failed to send ExecReq")
+        return 1
+    }
+    var eff_csv = allowed_csv
+    if eff_csv.len() == 0 {
+        eff_csv = "__NONE__"
+    }
+    let srv = ninep_server_with_tekbox(store_dir, 1, eff_csv, tekbox_bin)
+    var raw_tty = 0
+    if use_pty == 1 && io_isatty(0) == 1 {
+        trusted {
+            if tty_enter_raw(0) == 0 {
+                raw_tty = 1
+            }
+        }
+    }
+    var stdin_open = 0
+    if use_pty == 1 || io_isatty(0) == 0 {
+        stdin_open = 1
+        trusted {
+            let _ = fd_set_nonblocking(0, 1)
+        }
+    }
+    var stderr_open = 0
+    if efd >= 0 {
+        stderr_open = 1
+    }
+    var remote_exit = -1
+    var exec_acked = 0
+    var done = 0
+    while done == 0 {
+        let sig = sys_poll_signal()
+        if sig == 28 && use_pty == 1 {
+            let nr = sys_tty_rows()
+            let nc = sys_tty_cols()
+            let _ = mux_wire_write(wfd, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_resize(), nr, nc))
+        } else if sig == 2 || sig == 15 {
+            let _ = mux_wire_write(wfd, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_signal(), sig, 0))
+        }
+        var did_work = 0
+        if sys_poll_fd(rfd, 2) == 1 {
+            let raw = mux_wire_read_raw(rfd)
+            if mux_frame_ok(raw) == 0 {
+                done = 1
+            } else {
+                let fkind = mux_frame_kind(raw)
+                let fsid = mux_frame_stream_id(raw)
+                let fflags = mux_frame_flags(raw)
+                let fpayload = mux_frame_payload(raw)
+                if fkind == mux_kind_ninep() {
+                    let resp = ninep_handle_frame(srv, fpayload)
+                    let _ = mux_wire_write(wfd, fsid, mux_kind_ninep(), 0, resp)
+                    did_work = 1
+                } else if fkind == mux_kind_stdio() {
+                    if bytes_len(fpayload) > 0 {
+                        var target_fd = 1
+                        if fflags & mux_flag_stderr() != 0 {
+                            target_fd = 2
+                        }
+                        trusted {
+                            let _ = fd_write_all(target_fd, fpayload)
+                        }
+                    }
+                    did_work = 1
+                } else if fkind == mux_kind_control() {
+                    let op = mux_ctl_op(fpayload)
+                    if op == mux_op_exec_ack() {
+                        exec_acked = 1
+                    } else if op == mux_op_exit() {
+                        remote_exit = mux_ctl_arg0(fpayload)
+                        done = 1
+                    }
+                    did_work = 1
+                }
+            }
+        }
+        if done == 0 && exec_acked == 1 && stdin_open == 1 {
+            var in_chunk = bytes_new()
+            trusted {
+                in_chunk = fd_read(0, 16384)
+            }
+            if bytes_len(in_chunk) > 0 {
+                let _ = mux_wire_write(wfd, 2, mux_kind_stdio(), 0, in_chunk)
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    stdin_open = 0
+                    let _ = mux_wire_write(wfd, 2, mux_kind_stdio(), mux_flag_eof(), bytes_new())
+                }
+            }
+        }
+        if stderr_open == 1 {
+            var err_chunk = bytes_new()
+            trusted {
+                err_chunk = fd_read(efd, 16384)
+            }
+            if bytes_len(err_chunk) > 0 {
+                trusted {
+                    let _ = fd_write_all(2, err_chunk)
+                }
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    stderr_open = 0
+                }
+            }
+        }
+        if done == 0 && did_work == 0 {
+            var child_st = -2
+            trusted {
+                child_st = proc_try_wait(proc_h)
+            }
+            if child_st != -2 && sys_poll_fd(rfd, 0) == 0 {
+                done = 1
+            }
+        }
+    }
+    if raw_tty == 1 {
+        trusted {
+            let _ = tty_restore(0)
+        }
+    }
+    trusted {
+        let _ = proc_close_stdin(proc_h)
+    }
+    let child_rc = proc_wait(proc_h)
+    if remote_exit >= 0 {
+        return remote_exit
+    }
+    if child_rc >= 0 {
+        return child_rc
+    }
+    return 1
+}
+
+fn wedge_run_ws_mux(inout ws: K8sWsConn, sess: WedgeSession) -> i64
+    needs { SysRaw }
+{
+    let store_dir = sess.store_dir
+    let allowed_csv = sess.allowed_csv
+    let tekbox_bin = sess.tekbox_bin
+    let cmd = sess.cmd
+    let cmd_args = sess.cmd_args
+    let use_pty = sess.use_pty
+    let _ = sys_install_signals()
+    var rows = 24
+    var cols = 80
+    if use_pty == 1 {
+        let tr = sys_tty_rows()
+        let tc = sys_tty_cols()
+        if tr > 0 {
+            rows = tr
+        }
+        if tc > 0 {
+            cols = tc
+        }
+    }
+    let exec_req = mux_ctl_encode_exec_req(use_pty, rows, cols, cmd, cmd_args)
+    let init_frame = mux_wire_encode(0, mux_kind_control(), 0, exec_req)
+    if k8s_ws_send_channel(ws, 0, init_frame) < 0 {
+        let _ = eprint_str("wedge error: failed to send ExecReq over K8s WebSocket")
+        return 1
+    }
+    var eff_csv = allowed_csv
+    if eff_csv.len() == 0 {
+        eff_csv = "__NONE__"
+    }
+    let srv = ninep_server_with_tekbox(store_dir, 1, eff_csv, tekbox_bin)
+    var raw_tty = 0
+    if use_pty == 1 && io_isatty(0) == 1 {
+        trusted {
+            if tty_enter_raw(0) == 0 {
+                raw_tty = 1
+            }
+        }
+    }
+    var stdin_open = 0
+    if use_pty == 1 || io_isatty(0) == 0 {
+        stdin_open = 1
+        trusted {
+            let _ = fd_set_nonblocking(0, 1)
+        }
+    }
+    var mux_rx = bytes_new()
+    var remote_exit = -1
+    var exec_acked = 0
+    var done = 0
+    while done == 0 && ws.closed == 0 {
+        let sig = sys_poll_signal()
+        if sig == 28 && use_pty == 1 {
+            let nr = sys_tty_rows()
+            let nc = sys_tty_cols()
+            let f = mux_wire_encode(0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_resize(), nr, nc))
+            let _ = k8s_ws_send_channel(ws, 0, f)
+        } else if sig == 2 || sig == 15 {
+            let f = mux_wire_encode(0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_signal(), sig, 0))
+            let _ = k8s_ws_send_channel(ws, 0, f)
+        }
+        let msg = k8s_ws_poll_recv(inout ws, 5)
+        let mn = bytes_len(msg)
+        if mn > 1 {
+            let ch = bytes_get_u8(msg, 0)
+            let body = bytes_slice(msg, 1, mn)
+            if ch == 2 || ch == 3 {
+                trusted {
+                    let _ = fd_write_all(2, body)
+                }
+            } else if ch == 1 {
+                let _ = bytes_push_bytes(mux_rx, body)
+            }
+        }
+        var consumed = 0
+        let rlen = bytes_len(mux_rx)
+        while consumed + 10 <= rlen {
+            let plen = bytes_read_u32_le(mux_rx, consumed)
+            if consumed + 10 + plen > rlen {
+                break
+            }
+            let raw = bytes_slice(mux_rx, consumed, consumed + 10 + plen)
+            consumed = consumed + 10 + plen
+            let fkind = mux_frame_kind(raw)
+            let fsid = mux_frame_stream_id(raw)
+            let fflags = mux_frame_flags(raw)
+            let fpayload = mux_frame_payload(raw)
+            if fkind == mux_kind_ninep() {
+                let resp = ninep_handle_frame(srv, fpayload)
+                let wf = mux_wire_encode(fsid, mux_kind_ninep(), 0, resp)
+                let _ = k8s_ws_send_channel(ws, 0, wf)
+            } else if fkind == mux_kind_stdio() {
+                if bytes_len(fpayload) > 0 {
+                    var target_fd = 1
+                    if fflags & mux_flag_stderr() != 0 {
+                        target_fd = 2
+                    }
+                    trusted {
+                        let _ = fd_write_all(target_fd, fpayload)
+                    }
+                }
+            } else if fkind == mux_kind_control() {
+                let op = mux_ctl_op(fpayload)
+                if op == mux_op_exec_ack() {
+                    exec_acked = 1
+                } else if op == mux_op_exit() {
+                    remote_exit = mux_ctl_arg0(fpayload)
+                    done = 1
+                }
+            }
+        }
+        if consumed > 0 {
+            if consumed >= rlen {
+                mux_rx = bytes_new()
+            } else {
+                mux_rx = bytes_slice(mux_rx, consumed, rlen)
+            }
+        }
+        if done == 0 && exec_acked == 1 && stdin_open == 1 {
+            var in_chunk = bytes_new()
+            trusted {
+                in_chunk = fd_read(0, 16384)
+            }
+            if bytes_len(in_chunk) > 0 {
+                let wf = mux_wire_encode(2, mux_kind_stdio(), 0, in_chunk)
+                let _ = k8s_ws_send_channel(ws, 0, wf)
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    stdin_open = 0
+                    let wf = mux_wire_encode(2, mux_kind_stdio(), mux_flag_eof(), bytes_new())
+                    let _ = k8s_ws_send_channel(ws, 0, wf)
+                }
+            }
+        }
+    }
+    if raw_tty == 1 {
+        trusted {
+            let _ = tty_restore(0)
+        }
+    }
+    let _ = k8s_ws_close(inout ws)
+    if remote_exit >= 0 {
+        return remote_exit
+    }
+    return 1
+}
 
 pub fn wedge_run_local(store_dir: Str, closure_spec: Str, target_container: Str, cmd: Str, cmd_args: Str) -> Result<i64, Str>
     needs { SysRaw }
@@ -14,7 +675,11 @@ pub fn wedge_run_local(store_dir: Str, closure_spec: Str, target_container: Str,
     trusted {
         closure_csv = sys_nix_closure(closure_spec)
     }
-    let patch = back9_wedge_k8s_patch(target_container, "ghcr.io/back9/stub:static", "wedge")
+    var cname = target_container
+    if cname.len() == 0 {
+        cname = "app"
+    }
+    let patch = back9_wedge_k8s_patch(cname, "ghcr.io/jpetrucciani/back9-stub:v0.2.0", "wedge")
     var exec_line = "strace -p 1"
     if cmd.len() > 0 {
         exec_line = f"{cmd} {cmd_args}".trim()
@@ -34,7 +699,7 @@ pub fn wedge_run_local(store_dir: Str, closure_spec: Str, target_container: Str,
     trusted {
         tier = sys_mount_tier()
     }
-    let _ = str_print(f"wedge: K8s EphemeralContainer + WebSocket + 9P2000.L /nix/store ready (container={target_container}, 9p_port={port}, mount_tier={tier})")
+    let _ = str_print(f"wedge: K8s EphemeralContainer + WebSocket + 9P2000.L /nix/store ready (container={cname}, 9p_port={port}, mount_tier={tier})")
     var exit_code = 0
     if cmd.len() > 0 {
         trusted {
@@ -50,30 +715,74 @@ pub fn wedge_run_local(store_dir: Str, closure_spec: Str, target_container: Str,
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("wedge", "0.1.0", "Hot-Inject /nix/store into scratch/distroless Pods (back9)")
-    let _ = cli_path_opt(app, "store", "s", "Local Nix store root directory", "")
+    let app = cli_new("wedge", "0.2.0", "Hot-Inject /nix/store & tekbox into Kubernetes Pods or SSH hosts (back9)")
+    let _ = cli_opt(app, "pkg", "p", "Comma-separated tools ($PATH names, store paths, or nixpkgs# installables)", "")
+    let _ = cli_opt(app, "nix", "N", "Nix expression (`{ pkgs }: [ pkgs.strace ]`, `pkgs: [...]`, buildEnv) or .nix file", "")
+    let _ = cli_opt(app, "closure", "C", "Alias for --pkg (closure CSV, store path, or Nix installable)", "")
+    let _ = cli_path_opt(app, "store", "s", "Local Nix store root directory", "/nix/store")
     let _ = cli_env(app, "store", "BACK9_STORE")
-    let _ = cli_opt(app, "closure", "C", "Closure CSV or store path to expose", "")
+    let _ = cli_flag(app, "no-tekbox", "T", "Disable automatic tekbox (130-applet toolkit & shell) injection")
+    let _ = cli_path_opt(app, "tekbox-bin", "B", "Path to local Linux static tekbox binary (auto-cached from static.g7c.us if empty)", "")
+    let _ = cli_opt(app, "arch", "a", "Target Linux architecture for auto-fetched tekbox (x86_64-linux or aarch64-linux)", "")
+    let _ = cli_path_opt(app, "stub", "S", "Path to local back9-stub binary for live stdio mux + closure injection", "")
+    let _ = cli_env(app, "stub", "BACK9_STUB")
+    let _ = cli_opt(app, "remote-stub", "R", "Path to back9-stub on remote SSH target (auto-bootstrapped if empty)", "")
+    let _ = cli_path_opt(app, "push-stub", "P", "Upload a local Linux back9-stub over SSH stdin (air-gapped/dev hosts)", "")
     let _ = cli_path_opt(app, "materialize", "M", "Tier-3 zero-priv destination directory", "")
-    let _ = cli_opt(app, "container", "c", "Target Kubernetes container name", "app")
+    let _ = cli_opt(app, "container", "c", "Target Kubernetes container name (auto-detected from pod spec if empty)", "")
     let _ = cli_env(app, "container", "BACK9_CONTAINER")
+    let _ = cli_opt(app, "image", "i", "EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.0")
+    let _ = cli_opt(app, "ephemeral", "e", "Attach to an already-running ephemeral container name", "")
+    let _ = cli_path_opt(app, "kubeconfig", "k", "Path to kubeconfig file (defaults to $KUBECONFIG or ~/.kube/config)", "")
+    let _ = cli_flag(app, "kubectl", "K", "Use `kubectl exec -i` transport instead of direct TLS WebSocket")
+    let _ = cli_flag(app, "tier3", "3", "Force Tier-3 zero-privilege 9P closure materialization on stub")
+    let _ = cli_flag(app, "tty", "t", "Allocate a remote PTY for interactive commands")
     let _ = cli_flag(app, "local", "l", "Run in local verification mode")
-    let _ = cli_pos(app, "pod", "Target Kubernetes <ns>/<pod>", 0)
-    let _ = cli_allow_passthrough(app, "Command to execute inside the ephemeral container after `--`")
+    let _ = cli_pos(app, "target", "Target pod (k8s://<ns>/<pod> or k8s://<pod>) or SSH host ([ssh://]user@host)", 0)
+    let _ = cli_allow_passthrough(app, "Command to execute remotely after `--` (defaults to interactive `tekbox sh`)")
     let m = cli_parse(app)
     if cli_handled(m) != 0 {
         return cli_exit_code(m)
     }
-    let store_dir = cli_get(m, "store")
+    let pkg_spec = cli_get(m, "pkg")
+    let nix_spec = cli_get(m, "nix")
     let closure_spec = cli_get(m, "closure")
+    let store_dir = cli_get(m, "store")
+    let no_tekbox = cli_has(m, "no-tekbox")
+    let tekbox_bin_opt = cli_get(m, "tekbox-bin")
+    let arch_opt = cli_get(m, "arch")
+    let stub_path = cli_get(m, "stub")
+    let remote_stub_opt = cli_get(m, "remote-stub")
+    let push_stub_opt = cli_get(m, "push-stub")
     let materialize_dst = cli_get(m, "materialize")
     let container = cli_get(m, "container")
-    let cmd = cli_passthrough_cmd(m)
-    let cmd_args = cli_passthrough_args(m)
-    if materialize_dst.len() > 0 && store_dir.len() > 0 && closure_spec.len() > 0 {
+    let image = cli_get(m, "image")
+    let existing_ec = cli_get(m, "ephemeral")
+    let kubeconfig_path = cli_get(m, "kubeconfig")
+    let use_kubectl = cli_has(m, "kubectl")
+    let force_tier3 = cli_has(m, "tier3")
+    var use_pty = cli_has(m, "tty")
+    let local_mode = cli_has(m, "local")
+    let target_arg = cli_get(m, "target")
+    let raw_argv = wedge_collect_passthrough_argv()
+    var cmd = ""
+    let cmd_args = svec_new()
+    if svec_len(raw_argv) > 0 {
+        cmd = svec_get(raw_argv, 0)
+        var i = 1
+        while i < svec_len(raw_argv) {
+            let _ = svec_push(cmd_args, svec_get(raw_argv, i))
+            i = i + 1
+        }
+    }
+    if materialize_dst.len() > 0 && store_dir.len() > 0 && (closure_spec.len() > 0 || pkg_spec.len() > 0) {
+        var mat_spec = pkg_spec
+        if closure_spec.len() > 0 {
+            mat_spec = closure_spec
+        }
         var copied = 0
         trusted {
-            let closure_csv = sys_nix_closure(closure_spec)
+            let closure_csv = sys_nix_closure(mat_spec)
             copied = sys_materialize_closure(store_dir, closure_csv, materialize_dst)
         }
         if copied < 0 {
@@ -82,8 +791,131 @@ pub fn main() -> i64
         }
         let _ = str_print(f"wedge: materialized {copied} closure entries into {materialize_dst}")
     }
-    let _ = k8s_kubeconfig_server("")
-    let res = wedge_run_local(store_dir, closure_spec, container, cmd, cmd_args)
+    let is_live = stub_path.len() > 0 || local_mode == 0 && target_arg.len() > 0
+    if is_live {
+        var tekbox_bin = ""
+        if no_tekbox == 0 {
+            var target_arch = arch_opt
+            if target_arch.len() == 0 {
+                target_arch = wedge_default_target_arch()
+            }
+            tekbox_bin = wedge_ensure_tekbox(tekbox_bin_opt, target_arch)
+        }
+        if cmd.len() == 0 {
+            if tekbox_bin.len() > 0 {
+                cmd = "tekbox"
+                let _ = svec_push(cmd_args, "sh")
+                if io_isatty(0) == 1 && io_isatty(1) == 1 {
+                    use_pty = 1
+                }
+            } else {
+                let _ = eprint_str("wedge error: no command specified after `--` and tekbox is disabled/unavailable")
+                return 1
+            }
+        }
+        let allowed_csv = wedge_resolve_all_closures(store_dir, pkg_spec, closure_spec, nix_spec, cmd)
+        let sess = WedgeSession { store_dir: store_dir, allowed_csv: allowed_csv, tekbox_bin: tekbox_bin, cmd: cmd, cmd_args: cmd_args, use_pty: use_pty }
+        if stub_path.len() > 0 {
+            let sargs = svec_new()
+            let _ = svec_push(sargs, "--mode")
+            let _ = svec_push(sargs, "wedge")
+            let _ = svec_push(sargs, "--stdio")
+            if force_tier3 == 1 {
+                let _ = svec_push(sargs, "--tier3")
+            }
+            var sh = -1
+            trusted {
+                sh = proc_spawn(stub_path, sargs, "", svec_new())
+            }
+            if sh < 0 {
+                let _ = eprint_str(f"wedge error: failed to spawn stub `{stub_path}`")
+                return 1
+            }
+            return wedge_run_proc_mux(sh, sess)
+        }
+        let is_k8s = str_starts_with(target_arg, "k8s://") == 1 || str_starts_with(target_arg, "ssh://") == 0 && target_arg.contains("@") == 0 && str_index_of(target_arg, "/") > 0
+        if is_k8s == 0 {
+            var ssh_target = target_arg
+            if str_starts_with(ssh_target, "ssh://") == 1 {
+                ssh_target = str_slice(ssh_target, 6, ssh_target.len())
+            }
+            let sh = mux_ssh_spawn_stub(ssh_target, "0.2.0", "wedge", remote_stub_opt, push_stub_opt)
+            if sh < 0 {
+                let _ = eprint_str(f"wedge error: failed to spawn/bootstrap ssh to `{ssh_target}`")
+                return 1
+            }
+            return wedge_run_proc_mux(sh, sess)
+        }
+        var pod_spec = target_arg
+        if str_starts_with(pod_spec, "k8s://") == 1 {
+            pod_spec = str_slice(pod_spec, 6, pod_spec.len())
+        }
+        var ns = "default"
+        var pod = pod_spec
+        let slash = str_index_of(pod_spec, "/")
+        if slash > 0 {
+            ns = str_slice(pod_spec, 0, slash)
+            pod = str_slice(pod_spec, slash + 1, pod_spec.len())
+        }
+        if use_kubectl == 1 {
+            var cname = container
+            if existing_ec.len() > 0 {
+                cname = existing_ec
+            }
+            let kargs = svec_new()
+            let _ = svec_push(kargs, "exec")
+            let _ = svec_push(kargs, "-i")
+            let _ = svec_push(kargs, "-n")
+            let _ = svec_push(kargs, ns)
+            let _ = svec_push(kargs, pod)
+            if cname.len() > 0 {
+                let _ = svec_push(kargs, "-c")
+                let _ = svec_push(kargs, cname)
+            }
+            let _ = svec_push(kargs, "--")
+            let _ = svec_push(kargs, "/back9-stub")
+            let _ = svec_push(kargs, "--mode")
+            let _ = svec_push(kargs, "wedge")
+            let _ = svec_push(kargs, "--stdio")
+            if force_tier3 == 1 {
+                let _ = svec_push(kargs, "--tier3")
+            }
+            var kh = -1
+            trusted {
+                kh = proc_spawn("kubectl", kargs, "", svec_new())
+            }
+            if kh < 0 {
+                let _ = eprint_str("wedge error: failed to spawn `kubectl exec`")
+                return 1
+            }
+            return wedge_run_proc_mux(kh, sess)
+        }
+        let cfg = k8s_load_config(kubeconfig_path)
+        if cfg.ok == 0 {
+            let _ = eprint_str("wedge error: unable to load kubeconfig (set --kubeconfig or $KUBECONFIG)")
+            return 1
+        }
+        var ec_name = existing_ec
+        if ec_name.len() == 0 {
+            ec_name = k8s_attach_ephemeral_stub(cfg, ns, pod, container, image, "wedge")
+            if ec_name.len() == 0 {
+                let _ = eprint_str(f"wedge error: failed to attach EphemeralContainer to {ns}/{pod}")
+                return 1
+            }
+        }
+        var exec_path = f"/api/v1/namespaces/{ns}/pods/{pod}/exec?container={ec_name}&stdin=true&stdout=true&stderr=true&tty=false&command=/back9-stub&command=--mode&command=wedge&command=--stdio"
+        if force_tier3 == 1 {
+            exec_path = f"{exec_path}&command=--tier3"
+        }
+        var ws = k8s_ws_connect(cfg, exec_path)
+        if ws.closed == 1 || ws.handle < 0 {
+            let _ = eprint_str(f"wedge error: K8s WebSocket /exec upgrade failed for {ns}/{pod}/{ec_name}")
+            return 1
+        }
+        return wedge_run_ws_mux(inout ws, sess)
+    }
+    let legacy_args = cli_passthrough_args(m)
+    let res = wedge_run_local(store_dir, closure_spec, container, cmd, legacy_args)
     if res.is_ok() {
         return res.unwrap()
     }

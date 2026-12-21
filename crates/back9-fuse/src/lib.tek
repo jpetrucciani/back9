@@ -1,0 +1,973 @@
+//! back9-fuse — Pure-Tektite Linux FUSE 7.x userspace filesystem bridge backed by 9P2000.L over `back9-mux`.
+//!
+//! Translates Linux `/dev/fuse` kernel requests into `9P2000.L` RPCs sent over `back9-mux` Stream 1
+//! (`NineP`), enabling rootless remote directory mounts on any Linux host with `/dev/fuse`.
+import std::bytes
+import std::fs
+import std::sys_raw
+import back9_mux
+import back9_9p
+
+pub struct FuseBridge {
+    pub mux_rfd: i64,
+    pub mux_wfd: i64,
+    pub child_in_fd: i64,
+    pub child_pty_h: i64,
+    pub child_proc_h: i64,
+    pub next_ino: i64,
+    pub next_fid: i64,
+    pub next_tag: i64,
+    pub paths: StrVec,
+    pub ino_path: Map<i64, i64>,
+    pub hash_ino: Map<i64, i64>,
+    pub fh_fid: Map<i64, i64>,
+    pub mux_eof: i64,
+    pub local_uid: i64,
+    pub local_gid: i64,
+}
+
+fn fuse_hash_str(s: Str) -> i64 {
+    let b = bytes_from_str(s)
+    let n = bytes_len(b)
+    var h = 1469598103934665603
+    var i = 0
+    while i < n {
+        h = (h ^ bytes_get_u8(b, i)) * 1099511628211
+        i = i + 1
+    }
+    return h
+}
+
+pub fn fuse_bridge_new(mux_rfd: i64, mux_wfd: i64) -> FuseBridge {
+    let paths = svec_new()
+    let _ = svec_push(paths, "")
+    let ino_path = map_new()
+    let _ = map_set(ino_path, 1, 0)
+    let hash_ino = map_new()
+    let _ = map_set(hash_ino, fuse_hash_str(""), 1)
+    return FuseBridge { mux_rfd: mux_rfd, mux_wfd: mux_wfd, child_in_fd: -1, child_pty_h: -1, child_proc_h: -1, next_ino: 2, next_fid: 10, next_tag: 1, paths: paths, ino_path: ino_path, hash_ino: hash_ino, fh_fid: map_new(), mux_eof: 0, local_uid: 0, local_gid: 0 }
+}
+
+fn fuse_alloc_tag(inout br: FuseBridge) -> i64 {
+    let t = br.next_tag
+    br.next_tag = br.next_tag + 1
+    if br.next_tag > 60000 {
+        br.next_tag = 1
+    }
+    return t
+}
+
+fn fuse_alloc_fid(inout br: FuseBridge) -> i64 {
+    let f = br.next_fid
+    br.next_fid = br.next_fid + 1
+    return f
+}
+
+fn fuse_ino_path(br: FuseBridge, ino: i64) -> Str {
+    let idx = map_get(br.ino_path, ino, -1)
+    if idx < 0 {
+        return ""
+    }
+    return svec_get(br.paths, idx)
+}
+
+fn fuse_intern_path(inout br: FuseBridge, rel: Str) -> i64 {
+    if rel.len() == 0 {
+        return 1
+    }
+    let h = fuse_hash_str(rel)
+    let existing = map_get(br.hash_ino, h, -1)
+    if existing > 0 {
+        let ep = fuse_ino_path(br, existing)
+        if ep.eq(rel) == 1 {
+            return existing
+        }
+    }
+    let ino = br.next_ino
+    br.next_ino = br.next_ino + 1
+    let idx = svec_len(br.paths)
+    let _ = svec_push(br.paths, rel)
+    let _ = map_set(br.ino_path, ino, idx)
+    let _ = map_set(br.hash_ino, h, ino)
+    return ino
+}
+
+fn fuse_join(parent: Str, name: Str) -> Str {
+    if parent.len() == 0 {
+        return name
+    }
+    if name.len() == 0 {
+        return parent
+    }
+    return f"{parent}/{name}"
+}
+
+fn fuse_read_cstr(buf: Bytes, off: i64) -> Str {
+    let n = bytes_len(buf)
+    var end = off
+    while end < n {
+        if bytes_get_u8(buf, end) == 0 {
+            break
+        }
+        end = end + 1
+    }
+    if end <= off {
+        return ""
+    }
+    return bytes_to_str(bytes_slice(buf, off, end))
+}
+
+fn fuse_next_cstr_off(buf: Bytes, off: i64) -> i64 {
+    let n = bytes_len(buf)
+    var end = off
+    while end < n {
+        if bytes_get_u8(buf, end) == 0 {
+            return end + 1
+        }
+        end = end + 1
+    }
+    return n
+}
+
+pub fn fuse_dispatch_interleaved(inout br: FuseBridge, raw_frame: Bytes) -> i64
+    needs { SysRaw }
+{
+    let kind = mux_frame_kind(raw_frame)
+    let flags = mux_frame_flags(raw_frame)
+    let payload = mux_frame_payload(raw_frame)
+    if kind == mux_kind_stdio() {
+        if flags & mux_flag_eof() != 0 {
+            if br.child_proc_h >= 0 {
+                trusted {
+                    let _ = proc_close_stdin(br.child_proc_h)
+                }
+                br.child_in_fd = -1
+            }
+            return 0
+        }
+        if br.child_in_fd >= 0 && bytes_len(payload) > 0 {
+            trusted {
+                let _ = fd_write_all(br.child_in_fd, payload)
+            }
+        }
+        return 0
+    }
+    if kind == mux_kind_control() {
+        let op = mux_ctl_op(payload)
+        if op == mux_op_resize() && br.child_pty_h >= 0 {
+            let rows = mux_ctl_arg0(payload)
+            let cols = mux_ctl_arg1(payload)
+            trusted {
+                let _ = pty_resize(br.child_pty_h, rows, cols)
+            }
+        }
+        if op == mux_op_signal() {
+            let sig = mux_ctl_arg0(payload)
+            var sname = str_from_i64(sig)
+            if sig == 2 {
+                sname = "INT"
+            } else if sig == 15 {
+                sname = "TERM"
+            } else if sig == 9 {
+                sname = "KILL"
+            }
+            if br.child_pty_h >= 0 {
+                trusted {
+                    let _ = pty_kill(br.child_pty_h, sname)
+                }
+            } else if br.child_proc_h >= 0 {
+                trusted {
+                    let _ = proc_kill(br.child_proc_h, sname)
+                }
+            }
+        }
+    }
+    return 0
+}
+
+pub fn fuse_ninep_rpc(inout br: FuseBridge, req: Bytes) -> Bytes
+    needs { SysRaw }
+{
+    let w = mux_wire_write(br.mux_wfd, 1, mux_kind_ninep(), 0, req)
+    if w < 0 {
+        br.mux_eof = 1
+        return ninep_err(0, 5)
+    }
+    while true {
+        let raw = mux_wire_read_raw(br.mux_rfd)
+        if mux_frame_ok(raw) == 0 {
+            br.mux_eof = 1
+            return ninep_err(0, 5)
+        }
+        if mux_frame_kind(raw) == mux_kind_ninep() {
+            let out = mux_frame_payload(raw)
+            return out
+        }
+        let _ = fuse_dispatch_interleaved(inout br, raw)
+    }
+    return ninep_err(0, 5)
+}
+
+pub fn fuse_ninep_init(inout br: FuseBridge) -> i64
+    needs { SysRaw }
+{
+    let t1 = fuse_alloc_tag(inout br)
+    let rv = fuse_ninep_rpc(inout br, ninep_req_version(t1, 131072))
+    if ninep_msg_type(rv) != ninep_rversion() {
+        return -1
+    }
+    let t2 = fuse_alloc_tag(inout br)
+    let ra = fuse_ninep_rpc(inout br, ninep_req_attach(t2, 1))
+    if ninep_msg_type(ra) != ninep_rattach() {
+        return -1
+    }
+    return 0
+}
+
+fn fuse_out_wrap(unique: i64, err_neg: i64, body: Bytes) -> Bytes {
+    let total = 16 + bytes_len(body)
+    let out = bytes_new()
+    let _ = bytes_push_u32_le(out, total)
+    let _ = bytes_push_u32_le(out, err_neg)
+    let _ = bytes_push_u64_le(out, unique)
+    if bytes_len(body) > 0 {
+        let _ = bytes_push_bytes(out, body)
+    }
+    return out
+}
+
+fn fuse_out_err(unique: i64, posix_errno: i64) -> Bytes {
+    var ec = posix_errno
+    if ec <= 0 {
+        ec = 5
+    }
+    return fuse_out_wrap(unique, 0 - ec, bytes_new())
+}
+
+fn fuse_push_attr_from_rgetattr(br: FuseBridge, b: Bytes, ino: i64, rga: Bytes) -> i64 {
+    let mode = bytes_read_u32_le(rga, 28)
+    let nlink = bytes_read_u64_le(rga, 40)
+    let sz = bytes_read_u64_le(rga, 56)
+    let blocks = bytes_read_u64_le(rga, 72)
+    let atime = bytes_read_u64_le(rga, 80)
+    let mtime = bytes_read_u64_le(rga, 96)
+    let ctime = bytes_read_u64_le(rga, 112)
+    let _ = bytes_push_u64_le(b, ino)
+    let _ = bytes_push_u64_le(b, sz)
+    let _ = bytes_push_u64_le(b, blocks)
+    let _ = bytes_push_u64_le(b, atime)
+    let _ = bytes_push_u64_le(b, mtime)
+    let _ = bytes_push_u64_le(b, ctime)
+    let _ = bytes_push_u32_le(b, 0)
+    let _ = bytes_push_u32_le(b, 0)
+    let _ = bytes_push_u32_le(b, 0)
+    let _ = bytes_push_u32_le(b, mode)
+    let _ = bytes_push_u32_le(b, nlink)
+    let _ = bytes_push_u32_le(b, br.local_uid)
+    let _ = bytes_push_u32_le(b, br.local_gid)
+    let _ = bytes_push_u32_le(b, 0)
+    let _ = bytes_push_u32_le(b, 4096)
+    let _ = bytes_push_u32_le(b, 0)
+    return 0
+}
+
+fn fuse_push_entry_out(br: FuseBridge, b: Bytes, nodeid: i64, rga: Bytes) -> i64 {
+    let _ = bytes_push_u64_le(b, nodeid)
+    let _ = bytes_push_u64_le(b, 1)
+    let _ = bytes_push_u64_le(b, 1)
+    let _ = bytes_push_u64_le(b, 1)
+    let _ = bytes_push_u32_le(b, 0)
+    let _ = bytes_push_u32_le(b, 0)
+    let _ = fuse_push_attr_from_rgetattr(br, b, nodeid, rga)
+    return 0
+}
+
+fn fuse_walk_temp_fid(inout br: FuseBridge, rel: Str) -> i64
+    needs { SysRaw }
+{
+    let fid = fuse_alloc_fid(inout br)
+    let t = fuse_alloc_tag(inout br)
+    let rw = fuse_ninep_rpc(inout br, ninep_req_walk_path(t, 1, fid, rel))
+    if ninep_msg_type(rw) != ninep_rwalk() {
+        return -1
+    }
+    if rel.len() > 0 {
+        let nwqid = bytes_read_u16_le(rw, 7)
+        let raw_n = str_split_count(rel, "/")
+        var want = 0
+        var i = 0
+        while i < raw_n {
+            if str_split_get(rel, "/", i).len() > 0 {
+                want = want + 1
+            }
+            i = i + 1
+        }
+        if nwqid < want {
+            return -1
+        }
+    }
+    return fid
+}
+
+fn fuse_clunk_fid(inout br: FuseBridge, fid: i64) -> i64
+    needs { SysRaw }
+{
+    if fid <= 1 {
+        return 0
+    }
+    let t = fuse_alloc_tag(inout br)
+    let _ = fuse_ninep_rpc(inout br, ninep_req_clunk(t, fid))
+    return 0
+}
+
+fn fuse_stat_rel(inout br: FuseBridge, rel: Str) -> Bytes
+    needs { SysRaw }
+{
+    let fid = fuse_walk_temp_fid(inout br, rel)
+    if fid < 0 {
+        return ninep_err(0, 2)
+    }
+    let t = fuse_alloc_tag(inout br)
+    let rga = fuse_ninep_rpc(inout br, ninep_req_getattr(t, fid))
+    let _ = fuse_clunk_fid(inout br, fid)
+    return rga
+}
+
+pub fn fuse_handle_request(inout br: FuseBridge, req: Bytes) -> Bytes
+    needs { SysRaw }
+{
+    let n = bytes_len(req)
+    if n < 40 {
+        return bytes_new()
+    }
+    let opcode = bytes_read_u32_le(req, 4)
+    let unique = bytes_read_u64_le(req, 8)
+    let nodeid = bytes_read_u64_le(req, 16)
+    if opcode == 2 || opcode == 42 {
+        return bytes_new()
+    }
+    if opcode == 26 {
+        let body = bytes_new()
+        let _ = bytes_push_u32_le(body, 7)
+        let _ = bytes_push_u32_le(body, 31)
+        let _ = bytes_push_u32_le(body, 131072)
+        let _ = bytes_push_u32_le(body, 0)
+        let _ = bytes_push_u16_le(body, 16)
+        let _ = bytes_push_u16_le(body, 12)
+        let _ = bytes_push_u32_le(body, 131072)
+        let _ = bytes_push_u32_le(body, 1)
+        var z = 0
+        while z < 36 {
+            let _ = bytes_push_u8(body, 0)
+            z = z + 1
+        }
+        return fuse_out_wrap(unique, 0, body)
+    }
+    if opcode == 38 || opcode == 34 || opcode == 25 {
+        return fuse_out_wrap(unique, 0, bytes_new())
+    }
+    if opcode == 21 || opcode == 22 || opcode == 23 || opcode == 24 {
+        return fuse_out_err(unique, 95)
+    }
+    if opcode == 1 {
+        let parent = fuse_ino_path(br, nodeid)
+        let name = fuse_read_cstr(req, 40)
+        let rel = fuse_join(parent, name)
+        let rga = fuse_stat_rel(inout br, rel)
+        if ninep_msg_type(rga) != ninep_rgetattr() {
+            return fuse_out_err(unique, ninep_msg_errno(rga))
+        }
+        let child_ino = fuse_intern_path(inout br, rel)
+        let body = bytes_new()
+        let _ = fuse_push_entry_out(br, body, child_ino, rga)
+        return fuse_out_wrap(unique, 0, body)
+    }
+    if opcode == 3 {
+        let rel = fuse_ino_path(br, nodeid)
+        let rga = fuse_stat_rel(inout br, rel)
+        if ninep_msg_type(rga) != ninep_rgetattr() {
+            return fuse_out_err(unique, ninep_msg_errno(rga))
+        }
+        let body = bytes_new()
+        let _ = bytes_push_u64_le(body, 1)
+        let _ = bytes_push_u32_le(body, 0)
+        let _ = bytes_push_u32_le(body, 0)
+        let _ = fuse_push_attr_from_rgetattr(br, body, nodeid, rga)
+        return fuse_out_wrap(unique, 0, body)
+    }
+    if opcode == 4 {
+        if n < 120 {
+            return fuse_out_err(unique, 22)
+        }
+        let fvalid = bytes_read_u32_le(req, 40)
+        let sz = bytes_read_u64_le(req, 56)
+        let atime_s = bytes_read_u64_le(req, 72)
+        let mtime_s = bytes_read_u64_le(req, 80)
+        let mode = bytes_read_u32_le(req, 108)
+        var p9_valid = 0
+        if fvalid & 1 != 0 {
+            p9_valid = p9_valid | 1
+        }
+        if fvalid & 8 != 0 {
+            p9_valid = p9_valid | 8
+        }
+        if fvalid & 16 != 0 {
+            p9_valid = p9_valid | 32 | 128
+        }
+        if fvalid & 32 != 0 {
+            p9_valid = p9_valid | 64 | 256
+        }
+        let rel = fuse_ino_path(br, nodeid)
+        let fid = fuse_walk_temp_fid(inout br, rel)
+        if fid < 0 {
+            return fuse_out_err(unique, 2)
+        }
+        if p9_valid != 0 {
+            let ts = fuse_alloc_tag(inout br)
+            let rsa = fuse_ninep_rpc(inout br, ninep_req_setattr(ts, fid, p9_valid, mode, sz, atime_s, mtime_s))
+            if ninep_msg_type(rsa) != ninep_rsetattr() {
+                let _ = fuse_clunk_fid(inout br, fid)
+                return fuse_out_err(unique, ninep_msg_errno(rsa))
+            }
+        }
+        let tg = fuse_alloc_tag(inout br)
+        let rga = fuse_ninep_rpc(inout br, ninep_req_getattr(tg, fid))
+        let _ = fuse_clunk_fid(inout br, fid)
+        if ninep_msg_type(rga) != ninep_rgetattr() {
+            return fuse_out_err(unique, ninep_msg_errno(rga))
+        }
+        let body = bytes_new()
+        let _ = bytes_push_u64_le(body, 1)
+        let _ = bytes_push_u32_le(body, 0)
+        let _ = bytes_push_u32_le(body, 0)
+        let _ = fuse_push_attr_from_rgetattr(br, body, nodeid, rga)
+        return fuse_out_wrap(unique, 0, body)
+    }
+    if opcode == 14 || opcode == 27 {
+        var oflags = 0
+        if n >= 44 {
+            oflags = bytes_read_u32_le(req, 40)
+        }
+        let rel = fuse_ino_path(br, nodeid)
+        let fid = fuse_walk_temp_fid(inout br, rel)
+        if fid < 0 {
+            return fuse_out_err(unique, 2)
+        }
+        let t = fuse_alloc_tag(inout br)
+        let ro = fuse_ninep_rpc(inout br, ninep_req_lopen(t, fid, oflags))
+        if ninep_msg_type(ro) != ninep_rlopen() {
+            let _ = fuse_clunk_fid(inout br, fid)
+            return fuse_out_err(unique, ninep_msg_errno(ro))
+        }
+        let _ = map_set(br.fh_fid, fid, fid)
+        let body = bytes_new()
+        let _ = bytes_push_u64_le(body, fid)
+        let _ = bytes_push_u32_le(body, 0)
+        let _ = bytes_push_u32_le(body, 0)
+        return fuse_out_wrap(unique, 0, body)
+    }
+    if opcode == 35 {
+        if n < 57 {
+            return fuse_out_err(unique, 22)
+        }
+        let flags = bytes_read_u32_le(req, 40)
+        let mode = bytes_read_u32_le(req, 44)
+        let name = fuse_read_cstr(req, 56)
+        let parent = fuse_ino_path(br, nodeid)
+        let fid = fuse_walk_temp_fid(inout br, parent)
+        if fid < 0 {
+            return fuse_out_err(unique, 2)
+        }
+        let tc = fuse_alloc_tag(inout br)
+        let rc = fuse_ninep_rpc(inout br, ninep_req_lcreate(tc, fid, name, flags, mode))
+        if ninep_msg_type(rc) != ninep_rlcreate() {
+            let _ = fuse_clunk_fid(inout br, fid)
+            return fuse_out_err(unique, ninep_msg_errno(rc))
+        }
+        let rel = fuse_join(parent, name)
+        let child_ino = fuse_intern_path(inout br, rel)
+        let tg = fuse_alloc_tag(inout br)
+        let rga = fuse_ninep_rpc(inout br, ninep_req_getattr(tg, fid))
+        if ninep_msg_type(rga) != ninep_rgetattr() {
+            let _ = fuse_clunk_fid(inout br, fid)
+            return fuse_out_err(unique, ninep_msg_errno(rga))
+        }
+        let _ = map_set(br.fh_fid, fid, fid)
+        let body = bytes_new()
+        let _ = fuse_push_entry_out(br, body, child_ino, rga)
+        let _ = bytes_push_u64_le(body, fid)
+        let _ = bytes_push_u32_le(body, 0)
+        let _ = bytes_push_u32_le(body, 0)
+        return fuse_out_wrap(unique, 0, body)
+    }
+    if opcode == 15 {
+        if n < 60 {
+            return fuse_out_err(unique, 22)
+        }
+        let fh = bytes_read_u64_le(req, 40)
+        let offset = bytes_read_u64_le(req, 48)
+        let sz = bytes_read_u32_le(req, 56)
+        let t = fuse_alloc_tag(inout br)
+        let rr = fuse_ninep_rpc(inout br, ninep_req_read(t, fh, offset, sz))
+        if ninep_msg_type(rr) != ninep_rread() {
+            return fuse_out_err(unique, ninep_msg_errno(rr))
+        }
+        let rlen = bytes_read_u32_le(rr, 7)
+        if rlen <= 0 {
+            return fuse_out_wrap(unique, 0, bytes_new())
+        }
+        return fuse_out_wrap(unique, 0, bytes_slice(rr, 11, 11 + rlen))
+    }
+    if opcode == 16 {
+        if n < 80 {
+            return fuse_out_err(unique, 22)
+        }
+        let fh = bytes_read_u64_le(req, 40)
+        let offset = bytes_read_u64_le(req, 48)
+        let sz = bytes_read_u32_le(req, 56)
+        if 80 + sz > n {
+            return fuse_out_err(unique, 22)
+        }
+        let payload = bytes_slice(req, 80, 80 + sz)
+        let t = fuse_alloc_tag(inout br)
+        let rw = fuse_ninep_rpc(inout br, ninep_req_write(t, fh, offset, payload))
+        if ninep_msg_type(rw) != ninep_rwrite() {
+            return fuse_out_err(unique, ninep_msg_errno(rw))
+        }
+        let written = bytes_read_u32_le(rw, 7)
+        let body = bytes_new()
+        let _ = bytes_push_u32_le(body, written)
+        let _ = bytes_push_u32_le(body, 0)
+        return fuse_out_wrap(unique, 0, body)
+    }
+    if opcode == 28 {
+        if n < 60 {
+            return fuse_out_err(unique, 22)
+        }
+        let fh = bytes_read_u64_le(req, 40)
+        let offset = bytes_read_u64_le(req, 48)
+        let max_sz = bytes_read_u32_le(req, 56)
+        let t = fuse_alloc_tag(inout br)
+        let rd = fuse_ninep_rpc(inout br, ninep_req_readdir(t, fh, offset, max_sz))
+        if ninep_msg_type(rd) != ninep_rreaddir() {
+            return fuse_out_err(unique, ninep_msg_errno(rd))
+        }
+        let parent = fuse_ino_path(br, nodeid)
+        let dlen = bytes_read_u32_le(rd, 7)
+        let out = bytes_new()
+        var pos = 11
+        let end = 11 + dlen
+        while pos + 24 <= end {
+            let next_off = bytes_read_u64_le(rd, pos + 13)
+            let dtype = bytes_get_u8(rd, pos + 21)
+            let nlen = bytes_read_u16_le(rd, pos + 22)
+            pos = pos + 24
+            if pos + nlen > end {
+                break
+            }
+            let name_b = bytes_slice(rd, pos, pos + nlen)
+            let name = bytes_to_str(name_b)
+            pos = pos + nlen
+            let padded = (24 + nlen + 7) / 8 * 8
+            if bytes_len(out) + padded > max_sz && bytes_len(out) > 0 {
+                break
+            }
+            let cino = fuse_intern_path(inout br, fuse_join(parent, name))
+            let _ = bytes_push_u64_le(out, cino)
+            let _ = bytes_push_u64_le(out, next_off)
+            let _ = bytes_push_u32_le(out, nlen)
+            let _ = bytes_push_u32_le(out, dtype)
+            let _ = bytes_push_bytes(out, name_b)
+            var pad = padded - (24 + nlen)
+            while pad > 0 {
+                let _ = bytes_push_u8(out, 0)
+                pad = pad - 1
+            }
+        }
+        return fuse_out_wrap(unique, 0, out)
+    }
+    if opcode == 18 || opcode == 29 {
+        if n >= 48 {
+            let fh = bytes_read_u64_le(req, 40)
+            let _ = map_del(br.fh_fid, fh)
+            let _ = fuse_clunk_fid(inout br, fh)
+        }
+        return fuse_out_wrap(unique, 0, bytes_new())
+    }
+    if opcode == 20 {
+        if n >= 48 {
+            let fh = bytes_read_u64_le(req, 40)
+            let t = fuse_alloc_tag(inout br)
+            let _ = fuse_ninep_rpc(inout br, ninep_req_fsync(t, fh))
+        }
+        return fuse_out_wrap(unique, 0, bytes_new())
+    }
+    if opcode == 9 {
+        if n < 49 {
+            return fuse_out_err(unique, 22)
+        }
+        let mode = bytes_read_u32_le(req, 40)
+        let name = fuse_read_cstr(req, 48)
+        let parent = fuse_ino_path(br, nodeid)
+        let dfid = fuse_walk_temp_fid(inout br, parent)
+        if dfid < 0 {
+            return fuse_out_err(unique, 2)
+        }
+        let tm = fuse_alloc_tag(inout br)
+        let rm = fuse_ninep_rpc(inout br, ninep_req_mkdir(tm, dfid, name, mode))
+        let _ = fuse_clunk_fid(inout br, dfid)
+        if ninep_msg_type(rm) != ninep_rmkdir() {
+            return fuse_out_err(unique, ninep_msg_errno(rm))
+        }
+        let rel = fuse_join(parent, name)
+        let rga = fuse_stat_rel(inout br, rel)
+        if ninep_msg_type(rga) != ninep_rgetattr() {
+            return fuse_out_err(unique, ninep_msg_errno(rga))
+        }
+        let cino = fuse_intern_path(inout br, rel)
+        let body = bytes_new()
+        let _ = fuse_push_entry_out(br, body, cino, rga)
+        return fuse_out_wrap(unique, 0, body)
+    }
+    if opcode == 10 || opcode == 11 {
+        let name = fuse_read_cstr(req, 40)
+        let parent = fuse_ino_path(br, nodeid)
+        let dfid = fuse_walk_temp_fid(inout br, parent)
+        if dfid < 0 {
+            return fuse_out_err(unique, 2)
+        }
+        var uflags = 0
+        if opcode == 11 {
+            uflags = 512
+        }
+        let tu = fuse_alloc_tag(inout br)
+        let ru = fuse_ninep_rpc(inout br, ninep_req_unlinkat(tu, dfid, name, uflags))
+        let _ = fuse_clunk_fid(inout br, dfid)
+        if ninep_msg_type(ru) != ninep_runlinkat() {
+            return fuse_out_err(unique, ninep_msg_errno(ru))
+        }
+        return fuse_out_wrap(unique, 0, bytes_new())
+    }
+    if opcode == 12 || opcode == 45 {
+        var name_off = 48
+        if opcode == 45 {
+            name_off = 56
+        }
+        if n <= name_off {
+            return fuse_out_err(unique, 22)
+        }
+        let newdir_ino = bytes_read_u64_le(req, 40)
+        let old_name = fuse_read_cstr(req, name_off)
+        let new_off = fuse_next_cstr_off(req, name_off)
+        let new_name = fuse_read_cstr(req, new_off)
+        let old_dir = fuse_ino_path(br, nodeid)
+        let new_dir = fuse_ino_path(br, newdir_ino)
+        let old_dfid = fuse_walk_temp_fid(inout br, old_dir)
+        let new_dfid = fuse_walk_temp_fid(inout br, new_dir)
+        if old_dfid < 0 || new_dfid < 0 {
+            let _ = fuse_clunk_fid(inout br, old_dfid)
+            let _ = fuse_clunk_fid(inout br, new_dfid)
+            return fuse_out_err(unique, 2)
+        }
+        let tr = fuse_alloc_tag(inout br)
+        let rr = fuse_ninep_rpc(inout br, ninep_req_renameat(tr, old_dfid, old_name, new_dfid, new_name))
+        let _ = fuse_clunk_fid(inout br, old_dfid)
+        let _ = fuse_clunk_fid(inout br, new_dfid)
+        if ninep_msg_type(rr) != ninep_rrenameat() {
+            return fuse_out_err(unique, ninep_msg_errno(rr))
+        }
+        let old_rel = fuse_join(old_dir, old_name)
+        let new_rel = fuse_join(new_dir, new_name)
+        let old_h = fuse_hash_str(old_rel)
+        let new_h = fuse_hash_str(new_rel)
+        let moved_ino = map_get(br.hash_ino, old_h, -1)
+        if moved_ino > 1 {
+            let new_idx = svec_len(br.paths)
+            let _ = svec_push(br.paths, new_rel)
+            let _ = map_set(br.ino_path, moved_ino, new_idx)
+            let _ = map_del(br.hash_ino, old_h)
+            let _ = map_set(br.hash_ino, new_h, moved_ino)
+        } else {
+            let _ = fuse_intern_path(inout br, new_rel)
+        }
+        return fuse_out_wrap(unique, 0, bytes_new())
+    }
+    if opcode == 6 {
+        let name = fuse_read_cstr(req, 40)
+        let tgt_off = fuse_next_cstr_off(req, 40)
+        let target = fuse_read_cstr(req, tgt_off)
+        let parent = fuse_ino_path(br, nodeid)
+        let dfid = fuse_walk_temp_fid(inout br, parent)
+        if dfid < 0 {
+            return fuse_out_err(unique, 2)
+        }
+        let ts = fuse_alloc_tag(inout br)
+        let rs = fuse_ninep_rpc(inout br, ninep_req_symlink(ts, dfid, name, target))
+        let _ = fuse_clunk_fid(inout br, dfid)
+        if ninep_msg_type(rs) != ninep_rsymlink() {
+            return fuse_out_err(unique, ninep_msg_errno(rs))
+        }
+        let rel = fuse_join(parent, name)
+        let rga = fuse_stat_rel(inout br, rel)
+        if ninep_msg_type(rga) != ninep_rgetattr() {
+            return fuse_out_err(unique, ninep_msg_errno(rga))
+        }
+        let cino = fuse_intern_path(inout br, rel)
+        let body = bytes_new()
+        let _ = fuse_push_entry_out(br, body, cino, rga)
+        return fuse_out_wrap(unique, 0, body)
+    }
+    if opcode == 5 {
+        let rel = fuse_ino_path(br, nodeid)
+        let fid = fuse_walk_temp_fid(inout br, rel)
+        if fid < 0 {
+            return fuse_out_err(unique, 2)
+        }
+        let tr = fuse_alloc_tag(inout br)
+        let rr = fuse_ninep_rpc(inout br, ninep_req_readlink(tr, fid))
+        let _ = fuse_clunk_fid(inout br, fid)
+        if ninep_msg_type(rr) != ninep_rreadlink() {
+            return fuse_out_err(unique, ninep_msg_errno(rr))
+        }
+        let tgt = ninep_read_str(rr, 7)
+        return fuse_out_wrap(unique, 0, bytes_from_str(tgt))
+    }
+    if opcode == 13 {
+        if n < 49 {
+            return fuse_out_err(unique, 22)
+        }
+        let old_ino = bytes_read_u64_le(req, 40)
+        let new_name = fuse_read_cstr(req, 48)
+        let old_rel = fuse_ino_path(br, old_ino)
+        let parent = fuse_ino_path(br, nodeid)
+        let old_fid = fuse_walk_temp_fid(inout br, old_rel)
+        let dfid = fuse_walk_temp_fid(inout br, parent)
+        if old_fid < 0 || dfid < 0 {
+            let _ = fuse_clunk_fid(inout br, old_fid)
+            let _ = fuse_clunk_fid(inout br, dfid)
+            return fuse_out_err(unique, 2)
+        }
+        let tl = fuse_alloc_tag(inout br)
+        let rl = fuse_ninep_rpc(inout br, ninep_req_link(tl, dfid, old_fid, new_name))
+        let _ = fuse_clunk_fid(inout br, old_fid)
+        let _ = fuse_clunk_fid(inout br, dfid)
+        if ninep_msg_type(rl) != ninep_rlink() {
+            return fuse_out_err(unique, ninep_msg_errno(rl))
+        }
+        let rel = fuse_join(parent, new_name)
+        let rga = fuse_stat_rel(inout br, rel)
+        if ninep_msg_type(rga) != ninep_rgetattr() {
+            return fuse_out_err(unique, ninep_msg_errno(rga))
+        }
+        let cino = fuse_intern_path(inout br, rel)
+        let body = bytes_new()
+        let _ = fuse_push_entry_out(br, body, cino, rga)
+        return fuse_out_wrap(unique, 0, body)
+    }
+    if opcode == 17 {
+        let body = bytes_new()
+        let _ = bytes_push_u64_le(body, 1048576)
+        let _ = bytes_push_u64_le(body, 524288)
+        let _ = bytes_push_u64_le(body, 524288)
+        let _ = bytes_push_u64_le(body, 65536)
+        let _ = bytes_push_u64_le(body, 32768)
+        let _ = bytes_push_u32_le(body, 4096)
+        let _ = bytes_push_u32_le(body, 255)
+        let _ = bytes_push_u32_le(body, 4096)
+        let _ = bytes_push_u32_le(body, 0)
+        var s = 0
+        while s < 24 {
+            let _ = bytes_push_u8(body, 0)
+            s = s + 1
+        }
+        return fuse_out_wrap(unique, 0, body)
+    }
+    return fuse_out_err(unique, 38)
+}
+
+pub fn fuse_ninep_list_dir(inout br: FuseBridge, rel: Str) -> StrVec
+    needs { SysRaw }
+{
+    let names = svec_new()
+    let fid = fuse_walk_temp_fid(inout br, rel)
+    if fid < 0 {
+        return names
+    }
+    let to = fuse_alloc_tag(inout br)
+    let ro = fuse_ninep_rpc(inout br, ninep_req_lopen(to, fid, 0))
+    if ninep_msg_type(ro) != ninep_rlopen() {
+        let _ = fuse_clunk_fid(inout br, fid)
+        return names
+    }
+    var off = 0
+    while true {
+        let tr = fuse_alloc_tag(inout br)
+        let rd = fuse_ninep_rpc(inout br, ninep_req_readdir(tr, fid, off, 32768))
+        if ninep_msg_type(rd) != ninep_rreaddir() {
+            break
+        }
+        let dlen = bytes_read_u32_le(rd, 7)
+        if dlen <= 0 {
+            break
+        }
+        var pos = 11
+        let end = 11 + dlen
+        var progressed = 0
+        while pos + 24 <= end {
+            let next_off = bytes_read_u64_le(rd, pos + 13)
+            let nlen = bytes_read_u16_le(rd, pos + 22)
+            pos = pos + 24
+            if pos + nlen > end {
+                break
+            }
+            let name = bytes_to_str(bytes_slice(rd, pos, pos + nlen))
+            pos = pos + nlen
+            if name.len() > 0 && name.eq(".") == 0 && name.eq("..") == 0 {
+                let _ = svec_push(names, name)
+            }
+            off = next_off
+            progressed = 1
+        }
+        if progressed == 0 {
+            break
+        }
+    }
+    let _ = fuse_clunk_fid(inout br, fid)
+    return names
+}
+
+pub fn fuse_ninep_read_head(inout br: FuseBridge, rel: Str, max_bytes: i64) -> Bytes
+    needs { SysRaw }
+{
+    let fid = fuse_walk_temp_fid(inout br, rel)
+    if fid < 0 {
+        return bytes_new()
+    }
+    let to = fuse_alloc_tag(inout br)
+    let ro = fuse_ninep_rpc(inout br, ninep_req_lopen(to, fid, 0))
+    if ninep_msg_type(ro) != ninep_rlopen() {
+        let _ = fuse_clunk_fid(inout br, fid)
+        return bytes_new()
+    }
+    let tr = fuse_alloc_tag(inout br)
+    let rr = fuse_ninep_rpc(inout br, ninep_req_read(tr, fid, 0, max_bytes))
+    let _ = fuse_clunk_fid(inout br, fid)
+    if ninep_msg_type(rr) != ninep_rread() {
+        return bytes_new()
+    }
+    let rlen = bytes_read_u32_le(rr, 7)
+    if rlen <= 0 {
+        return bytes_new()
+    }
+    return bytes_slice(rr, 11, 11 + rlen)
+}
+
+pub fn fuse_materialize_9p_tree(inout br: FuseBridge, rel: Str, dst_dir: Str, depth: i64) -> i64
+    needs { SysRaw }
+{
+    if depth > 16 {
+        return 0
+    }
+    let _ = fs_mkdir_all(dst_dir)
+    let entries = fuse_ninep_list_dir(inout br, rel)
+    let n = svec_len(entries)
+    var copied = 0
+    var i = 0
+    while i < n {
+        let name = svec_get(entries, i)
+        let child_rel = fuse_join(rel, name)
+        let child_dst = f"{dst_dir}/{name}"
+        let rga = fuse_stat_rel(inout br, child_rel)
+        if ninep_msg_type(rga) == ninep_rgetattr() {
+            let mode = bytes_read_u32_le(rga, 28)
+            let ftype = mode & 61440
+            if ftype == 16384 {
+                copied = copied + fuse_materialize_9p_tree(inout br, child_rel, child_dst, depth + 1)
+            } else if ftype == 40960 {
+                let fid = fuse_walk_temp_fid(inout br, child_rel)
+                if fid >= 0 {
+                    let tr = fuse_alloc_tag(inout br)
+                    let rrl = fuse_ninep_rpc(inout br, ninep_req_readlink(tr, fid))
+                    let _ = fuse_clunk_fid(inout br, fid)
+                    if ninep_msg_type(rrl) == ninep_rreadlink() {
+                        let tgt = ninep_read_str(rrl, 7)
+                        let _ = fs_symlink(tgt, child_dst)
+                        copied = copied + 1
+                    }
+                }
+            } else if ftype == 32768 {
+                let fid = fuse_walk_temp_fid(inout br, child_rel)
+                if fid >= 0 {
+                    let to = fuse_alloc_tag(inout br)
+                    let ro = fuse_ninep_rpc(inout br, ninep_req_lopen(to, fid, 0))
+                    if ninep_msg_type(ro) == ninep_rlopen() {
+                        var ofd = -1
+                        trusted {
+                            ofd = fd_open(child_dst, 1 | 64 | 512 | 524288, mode & 511)
+                        }
+                        if ofd >= 0 {
+                            var foff = 0
+                            while true {
+                                let tr = fuse_alloc_tag(inout br)
+                                let rr = fuse_ninep_rpc(inout br, ninep_req_read(tr, fid, foff, 32768))
+                                if ninep_msg_type(rr) != ninep_rread() {
+                                    break
+                                }
+                                let rlen = bytes_read_u32_le(rr, 7)
+                                if rlen <= 0 {
+                                    break
+                                }
+                                let chunk = bytes_slice(rr, 11, 11 + rlen)
+                                trusted {
+                                    let _ = fd_write_all(ofd, chunk)
+                                }
+                                foff = foff + rlen
+                            }
+                            trusted {
+                                let _ = fd_close(ofd)
+                            }
+                            let _ = fs_chmod(child_dst, mode & 511)
+                            copied = copied + 1
+                        }
+                    }
+                    let _ = fuse_clunk_fid(inout br, fid)
+                }
+            }
+        }
+        i = i + 1
+    }
+    return copied
+}
+
+test "back9_fuse_init_and_getattr_codec" {
+    var pair_id = -1
+    var lfd = -1
+    var rfd = -1
+    trusted {
+        pair_id = fd_socketpair()
+        lfd = fd_pair_left(pair_id)
+        rfd = fd_pair_right(pair_id)
+    }
+    var br = fuse_bridge_new(lfd, lfd)
+    let init_req = bytes_new()
+    let _ = bytes_push_u32_le(init_req, 56)
+    let _ = bytes_push_u32_le(init_req, 26)
+    let _ = bytes_push_u64_le(init_req, 77)
+    let _ = bytes_push_u64_le(init_req, 0)
+    var k = 0
+    while k < 32 {
+        let _ = bytes_push_u8(init_req, 0)
+        k = k + 1
+    }
+    let resp = fuse_handle_request(inout br, init_req)
+    assert_eq(bytes_len(resp), 80)
+    assert_eq(bytes_read_u32_le(resp, 0), 80)
+    assert_eq(bytes_read_u32_le(resp, 4), 0)
+    assert_eq(bytes_read_u64_le(resp, 8), 77)
+    assert_eq(bytes_read_u32_le(resp, 16), 7)
+    assert_eq(bytes_read_u32_le(resp, 20), 31)
+    trusted {
+        let _ = fd_close(lfd)
+        let _ = fd_close(rfd)
+    }
+}

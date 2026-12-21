@@ -1,6 +1,6 @@
 [package]
 name = "back9"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2026"
 capabilities = ["sys_raw"]
 
@@ -8,6 +8,7 @@ capabilities = ["sys_raw"]
 members = [
     "crates/back9-mux",
     "crates/back9-9p",
+    "crates/back9-fuse",
     "crates/back9-net",
 ]
 

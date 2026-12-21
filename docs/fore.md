@@ -2,8 +2,8 @@
 
 `fore` exposes a confined local directory over `9P2000.L` (`v9fs`), negotiates a binary `back9-mux` session (`NineP` + `Stdio` + prioritized Stream 0 control), and executes a command cleanly.
 
-::: info `v0.1.0` status
-`--local` (confined `9P2000.L` + TCP `back9-mux` + single passthrough execution) and `--stub <path>` (live two-process `stdio` `back9-mux` handshake) are live today. Direct SSH `<target>` mode currently invokes `ssh -T -o BatchMode=yes <target> <cmd>`; full SSH-tunneled remote 9P mounting is in progress.
+::: tip End-to-end `fore` is live
+`fore <target> --mount "$PWD" -- <cmd...>` and two-process local mode (`fore --stub <path> --mount "$PWD" -- <cmd...>`) both run the full pure-`.tek` stack: confined writable `9P2000.L` over binary `back9-mux`, rootless Linux `/dev/fuse` 7.x mounting inside a private user+mount namespace (`CLONE_NEWUSER|CLONE_NEWNS`, zero `fusermount3`), interactive PTY (`-t`/`--tty`) with `SIGWINCH` resize and `SIGINT`/`SIGTERM` forwarding, and automatic remote `back9-stub` bootstrap over `ssh`.
 :::
 
 ## How It Works
@@ -34,41 +34,43 @@ fore [OPTIONS] [TARGET] [-- <COMMAND>...]
 
 ## Options
 
-| Flag            | Short | Env           | Default | Description                                                                            |
-| --------------- | ----- | ------------- | ------- | -------------------------------------------------------------------------------------- |
-| `--mount <dir>` | `-m`  | `BACK9_MOUNT` | `$PWD`  | Local directory exposed over `9P2000.L`                                                |
-| `--stub <path>` | `-s`  | `BACK9_STUB`  | `""`    | Path to local `back9-stub` binary for live stdio `back9-mux`                           |
-| `--local`       | `-l`  | —             | `false` | Run in local loopback verification mode                                                |
-| `<target>`      | —     | —             | `""`    | SSH target (e.g. `user@build-box`); requires `-- <cmd...>` (otherwise runs local mode) |
-| `-- <cmd...>`   | —     | —             | —       | Command and arguments to execute                                                       |
+| Flag                   | Short | Env           | Default | Description                                                                                  |
+| ---------------------- | ----- | ------------- | ------- | -------------------------------------------------------------------------------------------- |
+| `--mount <dir>`        | `-m`  | `BACK9_MOUNT` | `$PWD`  | Local directory exposed over writable `9P2000.L`                                             |
+| `--stub <path>`        | `-s`  | `BACK9_STUB`  | `""`    | Path to local `back9-stub` binary for live two-process stdio `back9-mux` + FUSE execution    |
+| `--remote-stub <path>` | `-R`  | —             | `""`    | Path to `back9-stub` on remote SSH target (auto-bootstrapped with SHA-256 check if omitted)  |
+| `--push-stub <path>`   | `-P`  | —             | `""`    | Upload a local Linux `back9-stub` over SSH stdin (for air-gapped hosts or unreleased builds) |
+| `--tty`                | `-t`  | —             | `false` | Allocate a remote PTY with raw-mode passthrough and `SIGWINCH` resize (like `ssh -t`)        |
+| `--local`              | `-l`  | —             | `false` | Run in local loopback verification mode                                                      |
+| `<target>`             | —     | —             | `""`    | SSH target (e.g. `user@build-box`); requires `-- <cmd...>` (otherwise runs local mode)       |
+| `-- <cmd...>`          | —     | —             | —       | Command and arguments to execute                                                             |
 
 Shared flags (`-h`/`--help`, `-V`/`--version`, `--completions <shell>`, `--manpage`, `--mcp-serve`) are available on every `back9` binary.
 
 ## Examples
 
-### Two-Process `stdio` `back9-mux` Handshake
+### Two-Process Local FUSE + `stdio` `back9-mux`
 
-Exercises the identical wire framing used over `ssh -T`:
+Exercises the identical wire framing, writable `9P2000.L` server, and rootless `/dev/fuse` mount used over `ssh -T`:
 
 ```bash
+# Handshake only:
 fore --stub "$(command -v back9-stub)" --mount "$PWD"
 # fore: live stdio back9-mux verified (fore:stdio:mount=...)
+
+# Execute a command inside the live rootless FUSE mount of $PWD:
+fore --stub "$(command -v back9-stub)" --mount "$PWD" -- sh -c 'pwd && ls -la'
 ```
 
-### Local Loopback Mode
+### SSH Target (Remote CPU / GPU Box)
 
-Starts a confined `9P2000.L` server over `--mount`, verifies a TCP `back9-mux` handshake, and executes the passthrough command once:
-
-```bash
-fore --local --mount "$PWD" -- uname -a
-```
-
-### SSH Target
-
-Uses your existing `~/.ssh/config` and `ssh-agent` (`ssh -T -o BatchMode=yes`):
+Uses your existing `~/.ssh/config` and `ssh-agent` (`ssh -T -o BatchMode=yes`) in a single SSH connection: checks `PATH` for a matching `back9-stub`, otherwise downloads and SHA-256-verifies `back9-stub` into `~/.cache/back9/back9-stub-<ver>` (or streams a local binary with `--push-stub`), mounts your local `--mount` directory via `/dev/fuse`, and streams stdout/stderr/PTY back locally:
 
 ```bash
-fore user@build-box --mount "$PWD" -- nproc
+fore user@gpu-box --mount "$PWD" -- nvidia-smi
+fore user@build-box --mount "$PWD" -- cargo build --release
+fore --tty user@gpu-box --mount "$PWD" -- bash
+fore user@airgapped-box --push-stub ./result/bin/back9-stub --mount "$PWD" -- make
 ```
 
 ## Confinement Guarantee

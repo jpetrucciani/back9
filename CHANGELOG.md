@@ -4,6 +4,32 @@ All notable changes to `back9` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-20
+
+### Added
+
+- **Pure-Tektite end-to-end `fore` (remote compute, local filesystem)** (`crates/back9-mux/src/lib.tek`, `crates/back9-9p/src/lib.tek`, `crates/back9-fuse/src/lib.tek`, `bins/fore.tek`, `bins/back9_stub.tek`):
+  - Streaming binary `back9-mux` wire codec (`u32 len | u32 stream_id | u8 kind | u8 flags`) with `ExecReq`/`ExecAck`, `Resize`, `Signal`, and `Exit` Stream 0 control framing.
+  - Full writable pure-`.tek` `9P2000.L` server (`TVERSION`, `TATTACH`, `TWALK`, `TLOPEN`, `TLCREATE`, `TREAD`, `TWRITE`, `TGETATTR`, `TSETATTR`, `TREADDIR`, `TMKDIR`, `TUNLINKAT`, `TRENAMEAT`, `TSYMLINK`, `TREADLINK`, `TLINK`, `TFSYNC`, `TSTATFS`, `TCLUNK`) with `sys_resolve_beneath_path` confinement and symlink-safe `lstat`/escape protection.
+  - New `back9-fuse` crate implementing a Linux `/dev/fuse` 7.x userspace filesystem bridge over `back9-mux` Stream 1 with rootless `CLONE_NEWUSER|CLONE_NEWNS` mounting (`sys_fuse_mount`, zero `fusermount3`) and automatic UID/GID remapping.
+  - Interactive PTY allocation (`-t`/`--tty`) with raw-mode terminal passthrough, `SIGWINCH` window-resize forwarding, and `SIGINT`/`SIGTERM` forwarding; separate `stdout`/`stderr` pipes by default.
+  - Hardened single-connection SSH auto-bootstrap (`mux_ssh_bootstrap_cmd`) checking `PATH` first, verifying `SHA-256` against `back9-stub.sha256` (`curl`/`wget` + `sha256sum`/`shasum`/`openssl` with PID-scoped atomic install), plus `--remote-stub` and `--push-stub` for air-gapped or dev hosts.
+- **Pure-Tektite end-to-end `wedge` (`/nix/store` & `tekbox` injection)** (`crates/back9-net/src/lib.tek`, `crates/back9-9p/src/lib.tek`, `crates/back9-fuse/src/lib.tek`, `bins/wedge.tek`, `bins/back9_stub.tek`):
+  - Pure-`.tek` `$KUBECONFIG` / `~/.kube/config` parser, HTTPS/mTLS 1.3 Kubernetes API client with automatic container name detection (`k8s://<ns>/<pod>`, `k8s://<pod>`, `PATCH .../ephemeralcontainers` + running-status polling), and RFC 6455 binary WebSocket (`v4.channel.k8s.io`) `/exec` streaming transport, plus `--kubectl` and `--stub` modes.
+  - Default-on [`tekbox`](https://tekbox.gemologic.dev) injection (130-applet static toolkit & interactive `tekbox sh` served virtually over `9P2000.L` and auto-cached with SHA-256 verification from `static.g7c.us/tekbox/latest`; disable with `--no-tekbox`), so `wedge k8s://<ns>/<pod>` or `wedge user@host` with no command drops straight into an interactive POSIX shell inside `FROM scratch` pods.
+  - Smart tool resolution via `-p`/`--pkg` (bare `$PATH` names auto-`realpath`ed to `/nix/store`, store paths, or `nixpkgs#...` flakes), `-N`/`--nix` (`{ pkgs }: [...]`, `pkgs: [...]`, `buildEnv`, or `.nix` file), and automatic command inference from `<cmd>` after `--`.
+  - SSH target support (`[ssh://]user@host` or `~/.ssh/config` host alias) with hardened single-connection SSH auto-bootstrap + `--push-stub` so you can bring local `/nix/store` closures and `tekbox` to any bare Linux SSH server without installing Nix.
+  - `back9-stub --mode wedge --stdio` mounts directly at `/nix/store` when `/nix/store` is empty/writable (pre-created in `ghcr.io/jpetrucciani/back9-stub`), or falls back to `/tmp/back9-wedge-<pid>` with automatic closure `ld-linux` + `LD_LIBRARY_PATH` resolution for dynamically linked Nix ELFs on unprivileged non-Nix SSH hosts; resolves commands directly from closure `bin/` directories and cleans up in pure `.tek` (zero `/bin/sh` or `/bin/rm`).
+  - Multi-arch (`linux/amd64`, `linux/arm64`) `FROM scratch` OCI image published to `ghcr.io/jpetrucciani/back9-stub:v<version>` in `.github/workflows/release.yml`.
+- **Pure-Tektite end-to-end `hook` (single-command remote `/net` borrowing)** (`crates/back9-net/src/lib.tek`, `bins/hook.tek`, `bins/back9_stub.tek`):
+  - Unprivileged local `CLONE_NEWUSER|CLONE_NEWNET|CLONE_NEWNS` sandbox configuring `lo` + `tun0` (`10.200.0.2/24`, default route via `10.200.0.1`) and bind-mounting an isolated `/etc/resolv.conf` without modifying the host network.
+  - Pure-`.tek` userspace IPv4/UDP/TCP L3 NAT & egress engine (`NetEgressEngine`) on `back9-stub --mode hook --stdio` forwarding UDP, DNS (redirected to remote `/etc/resolv.conf`), and full TCP flows using unprivileged sockets (zero `CAP_NET_ADMIN`) over SSH (with hardened auto-bootstrap), Kubernetes `k8s://<ns>/<pod>`, or local `--stub`.
+
+### Changed
+
+- **Toolchain upgraded to `tektite 0.1.2`** (`default.nix`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`):
+  - Uses upstream `tektite 0.1.2` POSIX/Linux systems primitives (`fd_*`, `proc_*`, `pty_*`, `tty_*`, `sys_unshare`, `sys_mount`, `sys_fuse_mount`, `sys_tun_open`, `sys_net_*`, `tls_*`, `net_udp_*`, `net_tcp_*`, `base64_*`, `crypto_sha1_buf`) with pure-`.tek` protocol code across the entire repository.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

@@ -15,6 +15,7 @@ export default defineConfig({
     nav: [
       { text: 'Home', link: '/' },
       { text: 'Getting Started', link: '/getting-started' },
+      { text: 'Use Cases', link: '/use-cases' },
       { text: 'Tools', link: '/fore' },
       { text: 'Architecture', link: '/architecture' },
       { text: 'Verification', link: '/VERIFICATION' },
@@ -25,6 +26,7 @@ export default defineConfig({
         text: 'Introduction',
         items: [
           { text: 'Getting Started', link: '/getting-started' },
+          { text: 'Use Cases & Workflows', link: '/use-cases' },
           { text: 'Architecture', link: '/architecture' },
         ],
       },

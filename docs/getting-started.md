@@ -2,10 +2,10 @@
 
 `back9` ships four standalone binaries built from a single [Tektite](https://github.com/jpetrucciani/tektite) workspace:
 
-- [`fore`](/fore) — remote compute over your local filesystem (~821 KiB static Linux ELF)
-- [`wedge`](/wedge) — `/nix/store` closure injection into Kubernetes pods (~813 KiB)
-- [`hook`](/hook) — single-command remote `/net` borrowing (~781 KiB)
-- [`back9-stub`](/back9-stub) — tiny static remote sidecar (`--mode fore|wedge|hook`, `--stdio`, ~709 KiB)
+- [`fore`](/fore) — remote compute over your local filesystem (~958 KiB static Linux ELF)
+- [`wedge`](/wedge) — `/nix/store` closure injection into Kubernetes pods (~2.5 MiB, with built-in TLS 1.3/mTLS K8s client)
+- [`hook`](/hook) — single-command remote `/net` borrowing (~2.4 MiB, with built-in `tun0` + SSH/K8s transports)
+- [`back9-stub`](/back9-stub) — tiny static remote sidecar (`--mode fore|wedge|hook`, `--stdio`, ~982 KiB)
 
 ## Install Prebuilt Releases
 
@@ -13,6 +13,7 @@ Prebuilt archives (`back9-vX.Y.Z-<system>.tar.gz`, bundling all four binaries, s
 
 - **GitHub Releases:** [github.com/jpetrucciani/back9/releases](https://github.com/jpetrucciani/back9/releases)
 - **Static binary mirror:** `https://static.g7c.us/back9/<version>/bin/<system>/<bin>` (with `/back9/latest` pointing to the current release)
+- **Container image (`FROM scratch`, `linux/amd64` + `linux/arm64`):** `ghcr.io/jpetrucciani/back9-stub:v<version>` (used by `wedge` and `hook k8s://` EphemeralContainers)
 
 ```bash
 # Example: fetch the latest `fore` binary and verify its SHA-256
@@ -26,7 +27,7 @@ chmod +x fore
 
 ## Build with Nix (`pkgs.buildTektite`)
 
-The pinned [default.nix](../default.nix) exposes a reproducible `pkg` derivation (~3.1 MiB single-path closure on Linux) that runs `tektite test .`, builds all four binaries (100% static musl ELFs on Linux; native Mach-O on `aarch64-darwin`), and runs install checks:
+The pinned [default.nix](../default.nix) exposes a reproducible `pkg` derivation (~6.6 MiB single-path closure on Linux) that runs `tektite test .`, builds all four binaries (100% static musl ELFs on Linux; native Mach-O on `aarch64-darwin`), and runs install checks:
 
 ```bash
 nix-build -A pkg

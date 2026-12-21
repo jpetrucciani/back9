@@ -1,9 +1,439 @@
 //! hook — Borrow Remote `/net` for One Command via L3 packet tunneling over `back9-mux`.
 //!
+//! Enters an unprivileged `CLONE_NEWUSER|CLONE_NEWNET|CLONE_NEWNS` sandbox, configures `tun0`
+//! (`10.200.0.2/24` + default route via `10.200.0.1`) and a private bind-mounted `/etc/resolv.conf`,
+//! and tunnels raw IPv4 packets over `back9-mux` Stream 3 (`NetL3`) to `back9-stub --mode hook --stdio`.
+//!
 //! Usage:
-//!   hook [--local | k8s://<ns>/<pod> | ssh://<host>] [--dns <ip>] [--query <name>] -- <cmd...>
+//!   hook --stub <back9-stub> [--dns 10.200.0.1] -- <cmd...>
+//!   hook [ssh://]<user@host> [--remote-stub <path>] [--push-stub <path>] -- <cmd...>
+//!   hook k8s://<ns>/<pod> [--container <c>] [--kubeconfig <path>] -- <cmd...>
+//!   hook --local [--dns <ip>] [--query <name>] -- <cmd...>
+import std::bytes
+import std::fs
+import std::sys_raw
 import back9_mux
 import back9_net
+
+fn hook_collect_passthrough_argv() -> StrVec {
+    let out = svec_new()
+    let argc = cli_arg_count()
+    var i = 0
+    var seen = 0
+    while i < argc {
+        let a = cli_arg(i)
+        if seen == 1 {
+            let _ = svec_push(out, a)
+        } else if a.eq("--") == 1 {
+            seen = 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn hook_current_gid() -> i64 {
+    let status = fs_read_str("/proc/self/status")
+    let n = str_split_count(status, "\n")
+    var i = 0
+    while i < n {
+        let line = str_split_get(status, "\n", i)
+        if str_starts_with(line, "Gid:") == 1 {
+            let rest = str_slice(line, 4, line.len()).trim()
+            let first = str_split_get(rest, "\t", 0)
+            let tok = str_split_get(first, " ", 0)
+            return str_to_i64(tok, sys_getuid())
+        }
+        i = i + 1
+    }
+    return sys_getuid()
+}
+
+fn hook_enter_isolated_netns(dns_ip: Str, resolv_tmp: Str) -> i64
+    needs { SysRaw }
+{
+    let uid = sys_getuid()
+    let gid = hook_current_gid()
+    var unshared = -1
+    if uid != 0 {
+        trusted {
+            unshared = sys_unshare(268435456 | 1073741824 | 131072)
+        }
+        if unshared < 0 {
+            return -1
+        }
+        trusted {
+            let _ = sys_write_id_maps(uid, gid)
+            let _ = sys_mount("", "/", "", 16384 | 262144, "")
+        }
+    } else {
+        trusted {
+            unshared = sys_unshare(1073741824 | 131072)
+        }
+        if unshared < 0 {
+            return -1
+        }
+        trusted {
+            let _ = sys_mount("", "/", "", 16384 | 262144, "")
+        }
+    }
+    var tun_fd = -1
+    trusted {
+        tun_fd = sys_tun_open("tun0")
+    }
+    if tun_fd < 0 {
+        return -1
+    }
+    var up_rc = -1
+    var rt_rc = -1
+    trusted {
+        let _ = sys_net_if_up("lo", "127.0.0.1", 8, 65536)
+        up_rc = sys_net_if_up("tun0", "10.200.0.2", 24, 1400)
+        rt_rc = sys_net_route_default("tun0", dns_ip)
+        let _ = fd_set_nonblocking(tun_fd, 1)
+    }
+    if up_rc < 0 || rt_rc < 0 {
+        trusted {
+            let _ = fd_close(tun_fd)
+        }
+        return -1
+    }
+    let _ = fs_write_str(resolv_tmp, f"nameserver {dns_ip}\noptions ndots:1\n")
+    trusted {
+        let _ = sys_mount(resolv_tmp, "/etc/resolv.conf", "", 4096, "")
+    }
+    return tun_fd
+}
+
+fn hook_run_proc_tun(stub_h: i64, dns_ip: Str, cmd: Str, cmd_args: StrVec) -> i64
+    needs { SysRaw }
+{
+    var stub_wfd = -1
+    var stub_rfd = -1
+    var stub_efd = -1
+    trusted {
+        stub_wfd = proc_stdin_fd(stub_h)
+        stub_rfd = proc_stdout_fd(stub_h)
+        stub_efd = proc_stderr_fd(stub_h)
+        let _ = fd_set_nonblocking(stub_efd, 1)
+    }
+    if stub_wfd < 0 || stub_rfd < 0 {
+        let _ = eprint_str("hook error: invalid remote stub pipe descriptors")
+        return 1
+    }
+    let hs = bytes_new()
+    let _ = bytes_push_u8(hs, mux_op_handshake())
+    let _ = bytes_push_bytes(hs, bytes_from_str(dns_ip))
+    if mux_wire_write(stub_wfd, 0, mux_kind_control(), 0, hs) < 0 {
+        let _ = eprint_str("hook error: failed to send hook handshake")
+        return 1
+    }
+    let ack = mux_wire_read_raw(stub_rfd)
+    if mux_frame_ok(ack) == 0 {
+        let _ = eprint_str("hook error: remote stub closed during handshake")
+        return 1
+    }
+    let resolv_tmp = f"/tmp/back9-hook-resolv-{sys_getpid()}.conf"
+    let tun_fd = hook_enter_isolated_netns(dns_ip, resolv_tmp)
+    if tun_fd < 0 {
+        let _ = eprint_str(f"hook error: failed to initialize CLONE_NEWNET/tun0 (errno={sys_last_errno()})")
+        let _ = mux_wire_write(stub_wfd, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 0, 0))
+        let _ = proc_wait(stub_h)
+        return 1
+    }
+    var ch = -1
+    trusted {
+        ch = proc_spawn(cmd, cmd_args, "", svec_new())
+    }
+    if ch < 0 {
+        let _ = eprint_str(f"hook error: failed to spawn `{cmd}` inside isolated netns")
+        trusted {
+            let _ = fd_close(tun_fd)
+        }
+        let _ = fs_remove(resolv_tmp)
+        let _ = mux_wire_write(stub_wfd, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 0, 0))
+        let _ = proc_wait(stub_h)
+        return 127
+    }
+    var ch_in = -1
+    var ch_out = -1
+    var ch_err = -1
+    trusted {
+        ch_in = proc_stdin_fd(ch)
+        ch_out = proc_stdout_fd(ch)
+        ch_err = proc_stderr_fd(ch)
+        let _ = fd_set_nonblocking(ch_out, 1)
+        let _ = fd_set_nonblocking(ch_err, 1)
+    }
+    var stdin_open = 0
+    if io_isatty(0) == 0 {
+        stdin_open = 1
+        trusted {
+            let _ = fd_set_nonblocking(0, 1)
+        }
+    }
+    var out_open = 1
+    var err_open = 1
+    var stub_err_open = 1
+    var child_exit = -2
+    while true {
+        var did_work = 0
+        var pkt = bytes_new()
+        trusted {
+            pkt = fd_read(tun_fd, 4096)
+        }
+        if bytes_len(pkt) >= 20 {
+            let _ = mux_wire_write(stub_wfd, 3, mux_kind_net_l3(), 0, pkt)
+            did_work = 1
+        }
+        if sys_poll_fd(stub_rfd, 0) == 1 {
+            let mf = mux_wire_read_raw(stub_rfd)
+            if mux_frame_ok(mf) == 1 {
+                if mux_frame_kind(mf) == mux_kind_net_l3() {
+                    let rpl = mux_frame_payload(mf)
+                    if bytes_len(rpl) >= 20 {
+                        trusted {
+                            let _ = fd_write_all(tun_fd, rpl)
+                        }
+                    }
+                }
+                did_work = 1
+            }
+        }
+        if out_open == 1 {
+            var c = bytes_new()
+            trusted {
+                c = fd_read(ch_out, 16384)
+            }
+            if bytes_len(c) > 0 {
+                trusted {
+                    let _ = fd_write_all(1, c)
+                }
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    out_open = 0
+                }
+            }
+        }
+        if err_open == 1 {
+            var ec = bytes_new()
+            trusted {
+                ec = fd_read(ch_err, 16384)
+            }
+            if bytes_len(ec) > 0 {
+                trusted {
+                    let _ = fd_write_all(2, ec)
+                }
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    err_open = 0
+                }
+            }
+        }
+        if stdin_open == 1 {
+            var ic = bytes_new()
+            trusted {
+                ic = fd_read(0, 16384)
+            }
+            if bytes_len(ic) > 0 {
+                trusted {
+                    let _ = fd_write_all(ch_in, ic)
+                }
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    stdin_open = 0
+                    trusted {
+                        let _ = proc_close_stdin(ch)
+                    }
+                }
+            }
+        }
+        if stub_err_open == 1 && stub_efd >= 0 {
+            var sec = bytes_new()
+            trusted {
+                sec = fd_read(stub_efd, 4096)
+            }
+            if bytes_len(sec) > 0 {
+                trusted {
+                    let _ = fd_write_all(2, sec)
+                }
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    stub_err_open = 0
+                }
+            }
+        }
+        if child_exit == -2 {
+            trusted {
+                child_exit = proc_try_wait(ch)
+            }
+        }
+        if child_exit != -2 && out_open == 0 && err_open == 0 {
+            break
+        }
+        if did_work == 0 {
+            let _ = sys_poll_fd(tun_fd, 2)
+        }
+    }
+    let _ = proc_wait(ch)
+    let _ = mux_wire_write(stub_wfd, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 0, 0))
+    trusted {
+        let _ = proc_close_stdin(stub_h)
+        let _ = fd_close(tun_fd)
+    }
+    let _ = proc_wait(stub_h)
+    let _ = fs_remove(resolv_tmp)
+    if child_exit < 0 {
+        return 1
+    }
+    return child_exit
+}
+
+fn hook_run_ws_tun(inout ws: K8sWsConn, dns_ip: Str, cmd: Str, cmd_args: StrVec) -> i64
+    needs { SysRaw }
+{
+    let hs = bytes_new()
+    let _ = bytes_push_u8(hs, mux_op_handshake())
+    let _ = bytes_push_bytes(hs, bytes_from_str(dns_ip))
+    let hs_frame = mux_wire_encode(0, mux_kind_control(), 0, hs)
+    if k8s_ws_send_channel(ws, 0, hs_frame) < 0 {
+        let _ = eprint_str("hook error: failed to send hook handshake over K8s WebSocket")
+        let _ = k8s_ws_close(inout ws)
+        return 1
+    }
+    let resolv_tmp = f"/tmp/back9-hook-resolv-{sys_getpid()}.conf"
+    let tun_fd = hook_enter_isolated_netns(dns_ip, resolv_tmp)
+    if tun_fd < 0 {
+        let _ = eprint_str(f"hook error: failed to initialize CLONE_NEWNET/tun0 (errno={sys_last_errno()})")
+        let _ = k8s_ws_close(inout ws)
+        return 1
+    }
+    var ch = -1
+    trusted {
+        ch = proc_spawn(cmd, cmd_args, "", svec_new())
+    }
+    if ch < 0 {
+        let _ = eprint_str(f"hook error: failed to spawn `{cmd}` inside isolated netns")
+        trusted {
+            let _ = fd_close(tun_fd)
+        }
+        let _ = fs_remove(resolv_tmp)
+        let _ = k8s_ws_close(inout ws)
+        return 127
+    }
+    var ch_out = -1
+    var ch_err = -1
+    trusted {
+        ch_out = proc_stdout_fd(ch)
+        ch_err = proc_stderr_fd(ch)
+        let _ = fd_set_nonblocking(ch_out, 1)
+        let _ = fd_set_nonblocking(ch_err, 1)
+    }
+    var mux_rx = bytes_new()
+    var out_open = 1
+    var err_open = 1
+    var child_exit = -2
+    while ws.closed == 0 {
+        var pkt = bytes_new()
+        trusted {
+            pkt = fd_read(tun_fd, 4096)
+        }
+        if bytes_len(pkt) >= 20 {
+            let wf = mux_wire_encode(3, mux_kind_net_l3(), 0, pkt)
+            let _ = k8s_ws_send_channel(ws, 0, wf)
+        }
+        let msg = k8s_ws_poll_recv(inout ws, 2)
+        let mn = bytes_len(msg)
+        if mn > 1 && bytes_get_u8(msg, 0) == 1 {
+            let _ = bytes_push_bytes(mux_rx, bytes_slice(msg, 1, mn))
+        }
+        var consumed = 0
+        let rlen = bytes_len(mux_rx)
+        while consumed + 10 <= rlen {
+            let plen = bytes_read_u32_le(mux_rx, consumed)
+            if consumed + 10 + plen > rlen {
+                break
+            }
+            let raw = bytes_slice(mux_rx, consumed, consumed + 10 + plen)
+            consumed = consumed + 10 + plen
+            if mux_frame_kind(raw) == mux_kind_net_l3() {
+                let rpl = mux_frame_payload(raw)
+                if bytes_len(rpl) >= 20 {
+                    trusted {
+                        let _ = fd_write_all(tun_fd, rpl)
+                    }
+                }
+            }
+        }
+        if consumed > 0 {
+            if consumed >= rlen {
+                mux_rx = bytes_new()
+            } else {
+                mux_rx = bytes_slice(mux_rx, consumed, rlen)
+            }
+        }
+        if out_open == 1 {
+            var c = bytes_new()
+            trusted {
+                c = fd_read(ch_out, 16384)
+            }
+            if bytes_len(c) > 0 {
+                trusted {
+                    let _ = fd_write_all(1, c)
+                }
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    out_open = 0
+                }
+            }
+        }
+        if err_open == 1 {
+            var ec = bytes_new()
+            trusted {
+                ec = fd_read(ch_err, 16384)
+            }
+            if bytes_len(ec) > 0 {
+                trusted {
+                    let _ = fd_write_all(2, ec)
+                }
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    err_open = 0
+                }
+            }
+        }
+        if child_exit == -2 {
+            trusted {
+                child_exit = proc_try_wait(ch)
+            }
+        }
+        if child_exit != -2 && out_open == 0 && err_open == 0 {
+            break
+        }
+    }
+    let _ = proc_wait(ch)
+    let ef = mux_wire_encode(0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 0, 0))
+    let _ = k8s_ws_send_channel(ws, 0, ef)
+    let _ = k8s_ws_close(inout ws)
+    trusted {
+        let _ = fd_close(tun_fd)
+    }
+    let _ = fs_remove(resolv_tmp)
+    if child_exit < 0 {
+        return 1
+    }
+    return child_exit
+}
 
 pub fn hook_run_local(dns_ip: Str, query: Str, cmd: Str, cmd_args: Str) -> Result<i64, Str>
     needs { SysRaw }
@@ -45,13 +475,21 @@ pub fn hook_run_local(dns_ip: Str, query: Str, cmd: Str, cmd_args: Str) -> Resul
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("hook", "0.1.0", "Borrow Remote /net for One Command (back9)")
+    let app = cli_new("hook", "0.2.0", "Borrow Remote /net for One Command (back9)")
     let _ = cli_opt(app, "dns", "d", "Isolated nameserver IP for tun0 resolv.conf", "10.200.0.1")
     let _ = cli_env(app, "dns", "BACK9_DNS")
-    let _ = cli_opt(app, "query", "q", "Probe DNS/service query for L3 verification", "A:postgres.prod.svc.cluster.local")
+    let _ = cli_opt(app, "query", "q", "Probe DNS/service query for local L3 verification", "A:postgres.prod.svc.cluster.local")
     let _ = cli_path_opt(app, "resolv-dir", "r", "Directory to write isolated resolv.conf", "")
+    let _ = cli_path_opt(app, "stub", "s", "Path to local back9-stub binary for live tun0 + NetL3 egress", "")
+    let _ = cli_env(app, "stub", "BACK9_STUB")
+    let _ = cli_opt(app, "remote-stub", "R", "Path to back9-stub on remote SSH target (auto-bootstrapped if empty)", "")
+    let _ = cli_path_opt(app, "push-stub", "P", "Upload a local Linux back9-stub over SSH stdin (air-gapped/dev hosts)", "")
+    let _ = cli_opt(app, "container", "c", "Target Kubernetes container name for k8s:// targets", "app")
+    let _ = cli_opt(app, "image", "i", "EphemeralContainer image containing /back9-stub for k8s:// targets", "ghcr.io/jpetrucciani/back9-stub:v0.2.0")
+    let _ = cli_opt(app, "ephemeral", "e", "Attach to an already-running ephemeral container name", "")
+    let _ = cli_path_opt(app, "kubeconfig", "k", "Path to kubeconfig file for k8s:// targets", "")
     let _ = cli_flag(app, "local", "l", "Run in local loopback L3 verification mode")
-    let _ = cli_pos(app, "target", "Remote target (k8s://<ns>/<pod> or ssh://<host>)", 0)
+    let _ = cli_pos(app, "target", "Remote target (ssh://<host>, user@host, or k8s://<ns>/<pod>)", 0)
     let _ = cli_allow_passthrough(app, "Local command to execute inside borrowed /net after `--`")
     let m = cli_parse(app)
     if cli_handled(m) != 0 {
@@ -60,14 +498,90 @@ pub fn main() -> i64
     let dns_ip = cli_get(m, "dns")
     let query = cli_get(m, "query")
     let resolv_dir = cli_get(m, "resolv-dir")
-    let cmd = cli_passthrough_cmd(m)
-    let cmd_args = cli_passthrough_args(m)
+    let stub_path = cli_get(m, "stub")
+    let remote_stub_opt = cli_get(m, "remote-stub")
+    let push_stub_opt = cli_get(m, "push-stub")
+    let container = cli_get(m, "container")
+    let image = cli_get(m, "image")
+    let existing_ec = cli_get(m, "ephemeral")
+    let kubeconfig_path = cli_get(m, "kubeconfig")
+    let local_mode = cli_has(m, "local")
+    let target = cli_get(m, "target")
+    let raw_argv = hook_collect_passthrough_argv()
+    var cmd = ""
+    let cmd_args = svec_new()
+    if svec_len(raw_argv) > 0 {
+        cmd = svec_get(raw_argv, 0)
+        var i = 1
+        while i < svec_len(raw_argv) {
+            let _ = svec_push(cmd_args, svec_get(raw_argv, i))
+            i = i + 1
+        }
+    }
     if resolv_dir.len() > 0 {
         trusted {
             let _ = sys_write_resolv_conf(resolv_dir, dns_ip)
         }
     }
-    let res = hook_run_local(dns_ip, query, cmd, cmd_args)
+    if stub_path.len() > 0 && cmd.len() > 0 {
+        let sargs = svec_new()
+        let _ = svec_push(sargs, "--mode")
+        let _ = svec_push(sargs, "hook")
+        let _ = svec_push(sargs, "--stdio")
+        var sh = -1
+        trusted {
+            sh = proc_spawn(stub_path, sargs, "", svec_new())
+        }
+        if sh < 0 {
+            let _ = eprint_str(f"hook error: failed to spawn stub `{stub_path}`")
+            return 1
+        }
+        return hook_run_proc_tun(sh, dns_ip, cmd, cmd_args)
+    }
+    if local_mode == 0 && target.len() > 0 && cmd.len() > 0 {
+        if str_starts_with(target, "k8s://") == 1 {
+            let pod_spec = str_slice(target, 6, target.len())
+            var ns = "default"
+            var pod = pod_spec
+            let slash = str_index_of(pod_spec, "/")
+            if slash > 0 {
+                ns = str_slice(pod_spec, 0, slash)
+                pod = str_slice(pod_spec, slash + 1, pod_spec.len())
+            }
+            let cfg = k8s_load_config(kubeconfig_path)
+            if cfg.ok == 0 {
+                let _ = eprint_str("hook error: unable to load kubeconfig")
+                return 1
+            }
+            var ec_name = existing_ec
+            if ec_name.len() == 0 {
+                ec_name = k8s_attach_ephemeral_stub(cfg, ns, pod, container, image, "hook")
+                if ec_name.len() == 0 {
+                    let _ = eprint_str(f"hook error: failed to attach EphemeralContainer to {ns}/{pod}")
+                    return 1
+                }
+            }
+            let exec_path = f"/api/v1/namespaces/{ns}/pods/{pod}/exec?container={ec_name}&stdin=true&stdout=true&stderr=true&tty=false&command=/back9-stub&command=--mode&command=hook&command=--stdio"
+            var ws = k8s_ws_connect(cfg, exec_path)
+            if ws.closed == 1 || ws.handle < 0 {
+                let _ = eprint_str(f"hook error: K8s WebSocket /exec upgrade failed for {ns}/{pod}/{ec_name}")
+                return 1
+            }
+            return hook_run_ws_tun(inout ws, dns_ip, cmd, cmd_args)
+        }
+        var ssh_target = target
+        if str_starts_with(ssh_target, "ssh://") == 1 {
+            ssh_target = str_slice(ssh_target, 6, ssh_target.len())
+        }
+        let sh = mux_ssh_spawn_stub(ssh_target, "0.2.0", "hook", remote_stub_opt, push_stub_opt)
+        if sh < 0 {
+            let _ = eprint_str(f"hook error: failed to spawn/bootstrap ssh to `{ssh_target}`")
+            return 1
+        }
+        return hook_run_proc_tun(sh, dns_ip, cmd, cmd_args)
+    }
+    let legacy_args = cli_passthrough_args(m)
+    let res = hook_run_local(dns_ip, query, cmd, legacy_args)
     if res.is_ok() {
         return res.unwrap()
     }

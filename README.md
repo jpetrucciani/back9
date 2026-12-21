@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="https://back9.gemologic.dev">Docs</a> ·
+  <a href="docs/use-cases.md">Use Cases</a> ·
   <a href="#install--build">Install</a> ·
   <a href="#quick-local-smoke-test">Smoke Test</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
@@ -13,14 +14,14 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-Plan 9-style remote compute, `/nix/store` injection, and `/net` borrowing — four compact, zero-dependency binaries written in [Tektite](https://github.com/jpetrucciani/tektite) (`.tek`): 100% static musl ELFs on Linux (**709–821 KiB** each, **3.1 MiB** total Nix closure) and native Mach-O binaries on `aarch64-darwin`.
+Plan 9-style remote compute, `/nix/store` injection, and `/net` borrowing — four compact, zero-dependency binaries written in [Tektite](https://github.com/jpetrucciani/tektite) (`.tek`): 100% static musl ELFs on Linux (**958 KiB–2.5 MiB** each, **6.6 MiB** total Nix closure) and native Mach-O binaries on `aarch64-darwin`.
 
-| Tool             | One-liner                                                | What you borrow                                                         | Auth / Transport                                                                                   |
-| ---------------- | -------------------------------------------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| **`fore`**       | **Remote compute, local filesystem**                     | Remote CPU/RAM/GPU while editing & compiling your local `$PWD`          | Plain `ssh -T` (`~/.ssh/config`, `ssh-agent`, ProxyJump) + binary `back9-mux` + `9P2000.L`         |
-| **`wedge`**      | **Hot-inject `/nix/store` into scratch/distroless pods** | Local Nix tools (`strace`, `tcpdump`, `gdb`, etc.) inside a running pod | `$KUBECONFIG` + K8s EphemeralContainers + WebSocket `/exec` + read-only `9P2000.L` closure         |
-| **`hook`**       | **Borrow remote `/net` for one command**                 | Remote pod/host DNS + VPC/ClusterIP routing for a single local command  | Local `CLONE_NEWUSER\|CLONE_NEWNET` + `tun0` ↔ `back9-mux` NetL3 ↔ remote zero-priv TCP/UDP egress |
-| **`back9-stub`** | **Tiny static remote sidecar (~709 KiB)**                | Runs on the remote host/pod (`--mode fore\|wedge\|hook`, `--stdio`)     | Speaks binary `back9-mux` over `stdin`/`stdout` (zero open ports, zero daemon)                     |
+| Tool             | One-liner                                               | What you borrow                                                        | Auth / Transport                                                                                   |
+| ---------------- | ------------------------------------------------------- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| **`fore`**       | **Remote compute, local filesystem**                    | Remote CPU/RAM/GPU while editing & compiling your local `$PWD`         | Plain `ssh -T` (`~/.ssh/config`, `ssh-agent`, ProxyJump) + binary `back9-mux` + `9P2000.L`         |
+| **`wedge`**      | **Hot-inject `/nix/store` into pods or bare SSH hosts** | Local Nix tools (`strace`, `rg`, `tcpdump`, `gdb`) anywhere            | `$KUBECONFIG` + K8s EphemeralContainers/WS `/exec` or `ssh -T` + read-only `9P2000.L` closure      |
+| **`hook`**       | **Borrow remote `/net` for one command**                | Remote pod/host DNS + VPC/ClusterIP routing for a single local command | Local `CLONE_NEWUSER\|CLONE_NEWNET` + `tun0` ↔ `back9-mux` NetL3 ↔ remote zero-priv TCP/UDP egress |
+| **`back9-stub`** | **Tiny static remote sidecar (~982 KiB)**               | Runs on the remote host/pod (`--mode fore\|wedge\|hook`, `--stdio`)    | Speaks binary `back9-mux` over `stdin`/`stdout` (zero open ports, zero daemon)                     |
 
 ## How It Works
 
@@ -30,7 +31,7 @@ Plan 9 treated filesystems, compute, and `/net` as interchangeable namespaces se
 - **[`wedge`](docs/wedge.md):** Computes the transitive Nix closure for a tool (`strace`, `tcpdump`, `gdb`), exposes _only_ those paths over read-only `9P2000.L`, attaches `back9-stub` via Kubernetes `EphemeralContainers` + WebSocket `/exec`, and degrades gracefully from kernel `v9fs` (Tier 1) → `/dev/fuse` (Tier 2) → zero-privilege closure materialization (Tier 3) inside `FROM scratch` pods.
 - **[`hook`](docs/hook.md):** Isolates a single local command inside a user+net namespace (`CLONE_NEWUSER|CLONE_NEWNET`) with `tun0` and a private `resolv.conf`, tunnels verified IPv4 packets over `back9-mux` (`NetL3`), and forwards TCP/UDP egress in userspace on the remote side with zero `CAP_NET_ADMIN`.
 
-> **Status (`v0.1.0`):** The core `back9-mux`, `back9-9p`, and `back9-net` protocols, `--local` loopback verification paths, live two-process `fore --stub back9-stub` stdio mux handshake, Tier-3 closure materialization (`wedge --materialize`), and formal TLA+ flow-control verification are live today. Full end-to-end remote SSH 9P mounting (`fore <target>`), live Kubernetes API pod injection (`wedge <ns>/<pod>`), and remote `tun0` forwarding (`hook <target>`) are in active development.
+> **Status (`v0.2.0`):** All three tools (**`fore`**, **`wedge`**, and **`hook`**) plus **`back9-stub`** are live end-to-end in pure `.tek` — including streaming binary `back9-mux`, confined writable & closure-filtered `9P2000.L`, rootless Linux `/dev/fuse` 7.x mounts + Tier-3 zero-privilege 9P closure materialization, interactive PTY/signal forwarding, SHA-256-verified single-connection SSH auto-bootstrap, direct mTLS Kubernetes EphemeralContainers + RFC 6455 WebSocket `/exec`, and isolated `CLONE_NEWUSER|CLONE_NEWNET` `tun0` L3 TCP/UDP/DNS tunneling.
 
 ---
 
@@ -76,6 +77,7 @@ tektite test --doc .
 
 back9-stub --mode fore
 fore --stub "$(command -v back9-stub)" --mount "$PWD"
+fore --stub "$(command -v back9-stub)" --mount "$PWD" -- ls -la
 ```
 
 For full per-tool usage, options, mount tiers, and local examples, see:
@@ -100,8 +102,9 @@ back9/
 │   ├── release.yml                 # tektite.toml version-bump GitHub Release + R2 static mirror
 │   └── docs.yml                    # VitePress GitHub Pages deploy (back9.gemologic.dev)
 ├── crates/
-│   ├── back9-mux/                  # Stream 0 control + credit-based backpressure mux
-│   ├── back9-9p/                   # 9P2000.L LocalFS (confinement) & NixStore (closure filter) providers
+│   ├── back9-mux/                  # Stream 0 control + credit-based binary wire multiplexer
+│   ├── back9-9p/                   # Pure-.tek writable 9P2000.L LocalFS (confinement) & NixStore providers
+│   ├── back9-fuse/                 # Pure-.tek Linux FUSE 7.x userspace filesystem bridge over 9P2000.L
 │   └── back9-net/                  # L3 IPv4/TCP/UDP framing, WebSocket codec, K8s ephemeral patch builder
 ├── bins/
 │   ├── fore.tek                    # Remote compute, local filesystem

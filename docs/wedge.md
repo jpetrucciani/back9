@@ -1,76 +1,110 @@
-# `wedge` — Hot-Inject `/nix/store` Into Pods
+# `wedge` — Hot-Inject `/nix/store` & `tekbox` Into Pods or SSH Hosts
 
-`wedge` exposes a filtered, read-only subset of `/nix/store` over `9P2000.L`, builds a Kubernetes `EphemeralContainers` strategic-merge patch and RFC 6455 WebSocket exec frame, and optionally materializes a Nix closure into a writable directory (Tier-3 zero-privilege mode for `FROM scratch` / distroless containers).
+`wedge` exposes a filtered, read-only subset of `/nix/store` plus [`tekbox`](https://tekbox.gemologic.dev) (130 built-in Unix applets & an injectable POSIX `sh`) over `9P2000.L` into any running Kubernetes pod (including literal `FROM scratch` / distroless containers) or any bare Linux SSH server — with zero image rebuilds and zero remote Nix installation.
 
-::: info `v0.1.0` status
-`--local` verification mode (closure computation via `sys_nix_closure`, read-only `9P2000.L` closure filtering, Tier-3 `--materialize`, Kubernetes `EphemeralContainers` patch construction, and WebSocket framing) is live today. `<pod>` is parsed for CLI stability while live Kubernetes API submission is wired up.
+::: tip End-to-end `wedge` is live (Kubernetes pods & bare Linux SSH hosts)
+`wedge k8s://<ns>/<pod>`, `wedge user@bare-box`, and local two-process mode (`wedge --stub <path>`) all run the full pure-`.tek` stack: default-on `tekbox` injection (`--no-tekbox` to opt out), auto-detected Kubernetes container name, smart `--pkg` / `$PATH` / `--nix` (`{ pkgs }: [...]`, `pkgs: [...]`, `buildEnv`, or `.nix` file) closure resolution, direct HTTPS/mTLS Kubernetes `EphemeralContainers` + RFC 6455 WebSocket (`v4.channel.k8s.io`) `/exec` (or `--kubectl`), hardened single-connection SSH auto-bootstrap, and automatic Tier-2 `/dev/fuse` → Tier-3 zero-privilege `9P2000.L` closure materialization.
 :::
 
 ## How It Works
 
-Production containers built `FROM scratch` or distroless deliberately omit shells, `strace`, `tcpdump`, and `gdb`. Rebuilding and redeploying an image with debug tools destroys the live failure state. `wedge` borrows tools straight from your local `/nix/store` into the running pod — without exposing the rest of your store.
+Production containers built `FROM scratch` or distroless deliberately omit shells, `strace`, `tcpdump`, and `gdb`. Rebuilding and redeploying an image with debug tools destroys the live failure state. `wedge` borrows tools straight from your local `/nix/store` (and `tekbox`) into the running pod or bare SSH host — without exposing the rest of your store.
 
 ```text
-  Local machine (wedge)                           Running K8s Pod (back9-stub)
+  Local machine (wedge)                           Running K8s Pod or SSH Host (back9-stub)
   ┌─────────────────────────────┐                 ┌──────────────────────────────┐
-  │ /nix/store (filtered to     │                 │ EphemeralContainer attached  │
-  │   requested closure ONLY)   │◄─── NineP ──────┤  to target container's PIDns │
-  │ $KUBECONFIG + K8s patch     │──── WS /exec ──►│ Tier 1/2 mount or Tier 3     │
-  │   (EphemeralContainers)     │   back9-mux     │   zero-priv materialization  │
+  │ /nix/store (filtered to     │                 │ EphemeralContainer (or SSH)  │
+  │   requested closure ONLY)   │◄─── NineP ──────┤  attached to target PIDns    │
+  │ + virtual tekbox (130 tools)│──── WS /exec ──►│ Tier-2 FUSE at /nix/store or │
+  │ $KUBECONFIG / ssh -T        │   back9-mux     │   Tier-3 zero-priv 9P copy   │
   └─────────────────────────────┘                 └──────────────────────────────┘
 ```
 
-1. **Compute the exact transitive closure:** Given a store path or closure CSV (`--closure`), `sys_nix_closure` resolves the minimal dependency set (via `nix-store -qR` when available).
-2. **Filter `/nix/store` at the `9P2000.L` boundary:** `back9-9p` starts a read-only `NixStore` provider that only serves paths in the allowed closure. Any lookup for sibling store entries returns `ENOENT`, keeping unrelated local derivations invisible to the cluster.
-3. **Attach over Kubernetes `EphemeralContainers` + WebSocket `/exec`:** `back9-net` builds the strategic-merge `ephemeralContainers` patch targeting `--container` and wraps session traffic in RFC 6455 WebSocket frames over the standard Kubernetes API server (reusing your `$KUBECONFIG`, no cluster ingress or sidecar ports).
-4. **Adapt to container privileges automatically:** Inside the pod, `back9-stub` negotiates the highest mount tier allowed by the pod's security context — kernel `v9fs` (Tier 1), `/dev/fuse` (Tier 2), or zero-privilege closure materialization into writable storage (Tier 3, `--materialize`), which works even in locked-down `FROM scratch` pods.
+1. **Inject `tekbox` by default (`--no-tekbox` to disable):** Running `wedge k8s://prod/api-0` with no command drops you straight into an interactive `tekbox sh` shell with 130 built-in Unix applets (`ls`, `cat`, `jq`, `sed`, `awk`, `tar`, `dig`, `nc`, `fd`, `ncdu`, `kill`, ...) — even inside a `FROM scratch` pod from a MacBook with no Nix installed (`tekbox` is auto-fetched and SHA-256-verified from `static.g7c.us/tekbox/latest` into `~/.cache/back9/`).
+2. **Resolve any Nix tools cleanly:** Specify tools via `-p`/`--pkg` (bare `$PATH` names auto-`realpath`ed to `/nix/store`, store paths, or `nixpkgs#...` flakes), via `-N`/`--nix` (inline `{ pkgs }: [...]`, `pkgs: [...]`, `buildEnv`, or a `.nix` file), or omit tool flags entirely and let `wedge` auto-infer the closure from your command name after `--`.
+3. **Strict closure filtering at the `9P2000.L` boundary:** `back9-9p` serves _only_ the requested transitive closure (plus virtual `tekbox` unless `--no-tekbox`). Sibling store entries return `ENOENT`, and all writes return `EROFS`.
+4. **Zero-`/bin/sh`, native `/nix/store` execution:** The published `FROM scratch` `ghcr.io/jpetrucciani/back9-stub:v<version>` image pre-creates empty `/tmp` and `/nix/store` dirs so dynamically linked Nix binaries resolve natively inside `FROM scratch` pods with zero `/bin/sh` and zero `/bin/rm`. On unprivileged non-Nix SSH hosts where `/` is read-only, `back9-stub` mounts in `/tmp` and transparently invokes the closure's `ld-linux` + `LD_LIBRARY_PATH`.
 
 ## Usage
 
 ```bash
-wedge [OPTIONS] [POD] [-- <COMMAND>...]
+wedge [OPTIONS] [TARGET] [-- <COMMAND>...]
 ```
+
+- **Kubernetes pod:** `k8s://<ns>/<pod>` or `k8s://<pod>` (defaults to `default` namespace; `<ns>/<pod>` also accepted)
+- **SSH host:** `ssh://<user@host>`, `user@host`, or any `~/.ssh/config` host alias
 
 ## Options
 
-| Flag                  | Short | Env               | Default | Description                                 |
-| --------------------- | ----- | ----------------- | ------- | ------------------------------------------- |
-| `--store <dir>`       | `-s`  | `BACK9_STORE`     | `""`    | Local Nix store root directory              |
-| `--closure <spec>`    | `-C`  | —                 | `""`    | Closure CSV or store path to expose         |
-| `--materialize <dir>` | `-M`  | —                 | `""`    | Tier-3 zero-privilege destination directory |
-| `--container <name>`  | `-c`  | `BACK9_CONTAINER` | `app`   | Target Kubernetes container name            |
-| `--local`             | `-l`  | —                 | `false` | Run in local verification mode              |
-| `<pod>`               | —     | —                 | `""`    | Target Kubernetes `<ns>/<pod>`              |
-| `-- <cmd...>`         | —     | —                 | —       | Command to execute after `--`               |
+| Flag                   | Short | Env                | Default                                  | Description                                                                        |
+| ---------------------- | ----- | ------------------ | ---------------------------------------- | ---------------------------------------------------------------------------------- |
+| `--pkg <specs>`        | `-p`  | —                  | `""`                                     | Comma-separated tools (`$PATH` names, store paths, or `nixpkgs#...` installables)  |
+| `--nix <expr-or-file>` | `-N`  | —                  | `""`                                     | Nix expr (`{ pkgs }: [...]`, `pkgs: [...]`, `buildEnv`) or `.nix` file             |
+| `--closure <spec>`     | `-C`  | —                  | `""`                                     | Alias for `--pkg`                                                                  |
+| `--store <dir>`        | `-s`  | `BACK9_STORE`      | `/nix/store`                             | Local Nix store root directory                                                     |
+| `--no-tekbox`          | `-T`  | —                  | `false`                                  | Disable automatic `tekbox` (130-applet toolkit & shell) injection                  |
+| `--tekbox-bin <path>`  | `-B`  | `BACK9_TEKBOX_BIN` | `""`                                     | Path to local Linux static `tekbox` binary (auto-cached if empty)                  |
+| `--arch <system>`      | `-a`  | —                  | host Linux arch / `x86_64-linux`         | Target Linux arch for auto-fetched `tekbox` (`x86_64-linux` or `aarch64-linux`)    |
+| `--stub <path>`        | `-S`  | `BACK9_STUB`       | `""`                                     | Path to local `back9-stub` binary for live two-process stdio mux                   |
+| `--remote-stub <path>` | `-R`  | —                  | `""`                                     | Path to `back9-stub` on remote SSH target (auto-bootstrapped if empty)             |
+| `--push-stub <path>`   | `-P`  | —                  | `""`                                     | Upload a local Linux `back9-stub` over SSH stdin (air-gapped/dev hosts)            |
+| `--materialize <dir>`  | `-M`  | —                  | `""`                                     | Local Tier-3 zero-privilege destination directory                                  |
+| `--container <name>`   | `-c`  | `BACK9_CONTAINER`  | auto-detected                            | Target Kubernetes container name (auto-detected from pod spec if empty)            |
+| `--image <ref>`        | `-i`  | —                  | `ghcr.io/jpetrucciani/back9-stub:v0.2.0` | EphemeralContainer image containing `/back9-stub`                                  |
+| `--ephemeral <name>`   | `-e`  | —                  | `""`                                     | Attach to an already-running ephemeral container name                              |
+| `--kubeconfig <path>`  | `-k`  | —                  | `$KUBECONFIG` / `~/.kube/config`         | Path to kubeconfig file                                                            |
+| `--kubectl`            | `-K`  | —                  | `false`                                  | Use `kubectl exec -i` transport instead of direct TLS WebSocket                    |
+| `--tier3`              | `-3`  | —                  | `false`                                  | Force Tier-3 zero-privilege 9P closure materialization on `back9-stub`             |
+| `--tty`                | `-t`  | —                  | `false`                                  | Allocate a remote PTY with raw-mode passthrough and `SIGWINCH` resize              |
+| `--local`              | `-l`  | —                  | `false`                                  | Run in local verification mode                                                     |
+| `<target>`             | —     | —                  | `""`                                     | `k8s://<ns>/<pod>`, `k8s://<pod>`, or SSH target (`[ssh://]user@host` / SSH alias) |
+| `-- <cmd...>`          | —     | —                  | `tekbox sh`                              | Command to execute remotely after `--` (defaults to interactive `tekbox sh`)       |
 
 Shared flags (`-h`/`--help`, `-V`/`--version`, `--completions <shell>`, `--manpage`, `--mcp-serve`) are available on every `back9` binary.
 
 ## Examples
 
-### Local Closure Filtering & Tier-3 Materialization
-
-Verifies that only requested store paths are exposed and copied, while sibling store entries stay invisible:
+### Drop Straight Into a `FROM scratch` Pod (`tekbox sh`)
 
 ```bash
-mkdir -p /tmp/fake-store/aaa-strace/bin /tmp/fake-store/zzz-secret/bin
-echo "strace-bin" > /tmp/fake-store/aaa-strace/bin/strace
-echo "secret"     > /tmp/fake-store/zzz-secret/bin/secret
+# Zero flags — auto-detects container, injects tekbox (130 applets), opens interactive `tekbox sh`:
+wedge k8s://prod/web-0
 
-wedge --local \
-  --store /tmp/fake-store \
-  --closure aaa-strace \
-  --materialize /tmp/injected-store \
-  --container distroless-app
-
-ls /tmp/injected-store
-# aaa-strace (never zzz-secret)
-rm -rf /tmp/fake-store /tmp/injected-store
+# Same thing with extra Nix debugging tools on PATH:
+wedge k8s://prod/web-0 -p strace,tcpdump,jq
+wedge k8s://prod/web-0 --nix '{ pkgs }: [ pkgs.strace pkgs.tcpdump pkgs.gdb ]'
 ```
 
-### Real Nix Store Path
-
-When `nix-store` is available, `sys_nix_closure` computes the transitive closure automatically:
+### One-Shot Command (Auto-Infers Closure From `$PATH`)
 
 ```bash
-wedge --local --store /nix/store --closure "$(which strace)" --container app
+# Auto-finds `strace` on local $PATH -> realpath -> /nix/store closure, runs inside the pod:
+wedge k8s://prod/web-0 -- strace -p 1
+
+# Bring local ripgrep to a bare Ubuntu/Alpine/RHEL SSH host (no Nix installed there):
+wedge user@bare-ubuntu -- rg "ERROR" /var/log/
+wedge -t bare-ubuntu --nix ./debug-tools.nix
+```
+
+### Custom Nix Expression or `.nix` File (`--nix`)
+
+`--nix` accepts `{ pkgs }: [...]`, `pkgs: [...]`, a single derivation (e.g. `pkgs.buildEnv`), or a `.nix` file path:
+
+```bash
+wedge k8s://prod/api-0 --nix '{ pkgs }: [ pkgs.strace pkgs.jq pkgs.sqlite ]'
+wedge k8s://prod/api-0 --nix 'pkgs: pkgs.buildEnv { name = "dbg"; paths = [ pkgs.strace pkgs.jq ]; }'
+wedge user@bare-box --nix ./debug-tools.nix
+```
+
+### Local Two-Process Verification (`--stub`)
+
+```bash
+# Interactive tekbox sh over local two-process 9P2000.L:
+wedge --stub "$(command -v back9-stub)"
+
+# Auto-infer `jq` from $PATH without tekbox:
+wedge --stub "$(command -v back9-stub)" --no-tekbox -- jq --version
+
+# Force Tier-3 zero-privilege 9P materialization (simulates FROM scratch pods):
+wedge --stub "$(command -v back9-stub)" --tier3 -p jq -- jq --version
 ```

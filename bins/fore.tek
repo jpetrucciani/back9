@@ -1,10 +1,30 @@
 //! fore — Remote Compute, Local Filesystem (`fore [--local | <target>] [--mount <dir>] -- <cmd...>`).
 //!
-//! Starts a confined 9P2000.L LocalFS server over `$PWD` (or `--mount <dir>`), opens a
-//! `back9-mux` control + NineP + Stdio session over live TCP wire framing, forwards terminal
-//! geometry & POSIX signals, and executes `<cmd...>` cleanly.
+//! Serves `--mount` (default `$PWD`) over pure-Tektite writable `9P2000.L` multiplexed with
+//! `Stdio` and prioritized Stream 0 control frames (`Resize`, `Signal`, `ExitCode`) over a live
+//! `back9-stub --mode fore --stdio` pipe (local `--stub` or remote `ssh -T <target>`).
+import std::bytes
+import std::fs
+import std::sys_raw
 import back9_mux
 import back9_9p
+
+fn fore_collect_passthrough_argv() -> StrVec {
+    let out = svec_new()
+    let argc = cli_arg_count()
+    var seen_dd = 0
+    var i = 0
+    while i < argc {
+        let a = cli_arg(i)
+        if seen_dd == 1 {
+            let _ = svec_push(out, a)
+        } else if a.eq("--") == 1 {
+            seen_dd = 1
+        }
+        i = i + 1
+    }
+    return out
+}
 
 pub fn fore_run_local(mount_dir: Str, cmd: Str, cmd_args: Str) -> Result<i64, Str>
     needs { SysRaw }
@@ -44,14 +64,170 @@ pub fn fore_run_local(mount_dir: Str, cmd: Str, cmd_args: Str) -> Result<i64, St
     return Ok(exit_code)
 }
 
+fn fore_run_mux_session(proc_h: i64, mount_dir: Str, cmd: Str, args_svec: StrVec, use_pty: i64) -> i64
+    needs { SysRaw }
+{
+    let _ = sys_install_signals()
+    var wfd = -1
+    var rfd = -1
+    var efd = -1
+    trusted {
+        wfd = proc_stdin_fd(proc_h)
+        rfd = proc_stdout_fd(proc_h)
+        efd = proc_stderr_fd(proc_h)
+        if efd >= 0 {
+            let _ = fd_set_nonblocking(efd, 1)
+        }
+    }
+    let rows = sys_tty_rows()
+    let cols = sys_tty_cols()
+    let exec_req = mux_ctl_encode_exec_req(use_pty, rows, cols, cmd, args_svec)
+    if mux_wire_write(wfd, 0, mux_kind_control(), 0, exec_req) < 0 {
+        let _ = proc_wait(proc_h)
+        let _ = eprint_str("fore error: failed to send ExecReq to back9-stub")
+        return 1
+    }
+    let srv = ninep_server_new(mount_dir, 0, "")
+    var raw_tty = 0
+    if use_pty == 1 && io_isatty(0) == 1 {
+        trusted {
+            if tty_enter_raw(0) == 0 {
+                raw_tty = 1
+            }
+        }
+    }
+    var stdin_open = 0
+    if use_pty == 1 || io_isatty(0) == 0 {
+        stdin_open = 1
+        trusted {
+            let _ = fd_set_nonblocking(0, 1)
+        }
+    }
+    var stderr_open = 0
+    if efd >= 0 {
+        stderr_open = 1
+    }
+    var remote_exit = -1
+    var exec_acked = 0
+    var done = 0
+    while done == 0 {
+        let sig = sys_poll_signal()
+        if sig == 28 && use_pty == 1 {
+            let nr = sys_tty_rows()
+            let nc = sys_tty_cols()
+            let _ = mux_wire_write(wfd, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_resize(), nr, nc))
+        } else if sig == 2 || sig == 15 {
+            let _ = mux_wire_write(wfd, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_signal(), sig, 0))
+        }
+        var did_work = 0
+        if sys_poll_fd(rfd, 2) == 1 {
+            let raw = mux_wire_read_raw(rfd)
+            if mux_frame_ok(raw) == 0 {
+                done = 1
+            } else {
+                let fkind = mux_frame_kind(raw)
+                let fsid = mux_frame_stream_id(raw)
+                let fflags = mux_frame_flags(raw)
+                let fpayload = mux_frame_payload(raw)
+                if fkind == mux_kind_ninep() {
+                    let resp = ninep_handle_frame(srv, fpayload)
+                    let _ = mux_wire_write(wfd, fsid, mux_kind_ninep(), 0, resp)
+                    did_work = 1
+                } else if fkind == mux_kind_stdio() {
+                    if bytes_len(fpayload) > 0 {
+                        var target_fd = 1
+                        if fflags & mux_flag_stderr() != 0 {
+                            target_fd = 2
+                        }
+                        trusted {
+                            let _ = fd_write_all(target_fd, fpayload)
+                        }
+                    }
+                    did_work = 1
+                } else if fkind == mux_kind_control() {
+                    let op = mux_ctl_op(fpayload)
+                    if op == mux_op_exec_ack() {
+                        exec_acked = 1
+                    } else if op == mux_op_exit() {
+                        remote_exit = mux_ctl_arg0(fpayload)
+                        done = 1
+                    }
+                    did_work = 1
+                }
+            }
+        }
+        if done == 0 && exec_acked == 1 && stdin_open == 1 {
+            var in_chunk = bytes_new()
+            trusted {
+                in_chunk = fd_read(0, 16384)
+            }
+            if bytes_len(in_chunk) > 0 {
+                let _ = mux_wire_write(wfd, 2, mux_kind_stdio(), 0, in_chunk)
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    stdin_open = 0
+                    let _ = mux_wire_write(wfd, 2, mux_kind_stdio(), mux_flag_eof(), bytes_new())
+                }
+            }
+        }
+        if stderr_open == 1 {
+            var err_chunk = bytes_new()
+            trusted {
+                err_chunk = fd_read(efd, 16384)
+            }
+            if bytes_len(err_chunk) > 0 {
+                trusted {
+                    let _ = fd_write_all(2, err_chunk)
+                }
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    stderr_open = 0
+                }
+            }
+        }
+        if done == 0 && did_work == 0 {
+            var child_st = -2
+            trusted {
+                child_st = proc_try_wait(proc_h)
+            }
+            if child_st != -2 && sys_poll_fd(rfd, 0) == 0 {
+                done = 1
+            }
+        }
+    }
+    if raw_tty == 1 {
+        trusted {
+            let _ = tty_restore(0)
+        }
+    }
+    trusted {
+        let _ = proc_close_stdin(proc_h)
+    }
+    let child_rc = proc_wait(proc_h)
+    if remote_exit >= 0 {
+        return remote_exit
+    }
+    if child_rc >= 0 {
+        return child_rc
+    }
+    return 1
+}
+
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("fore", "0.1.0", "Remote Compute, Local Filesystem (back9)")
+    let app = cli_new("fore", "0.2.0", "Remote Compute, Local Filesystem (back9)")
     let _ = cli_path_opt(app, "mount", "m", "Local directory exposed over 9P2000.L", cwd_str())
     let _ = cli_env(app, "mount", "BACK9_MOUNT")
-    let _ = cli_path_opt(app, "stub", "s", "Path to local back9-stub binary for stdio mux", "")
+    let _ = cli_path_opt(app, "stub", "s", "Path to local back9-stub binary for live stdio mux", "")
     let _ = cli_env(app, "stub", "BACK9_STUB")
+    let _ = cli_opt(app, "remote-stub", "R", "Path to back9-stub on remote SSH target (auto-bootstrapped if empty)", "")
+    let _ = cli_path_opt(app, "push-stub", "P", "Upload a local Linux back9-stub over SSH stdin (air-gapped/dev hosts)", "")
+    let _ = cli_flag(app, "tty", "t", "Allocate a remote PTY for interactive commands")
     let _ = cli_flag(app, "local", "l", "Run in local loopback verification mode")
     let _ = cli_pos(app, "target", "SSH target (e.g. user@build-box)", 0)
     let _ = cli_allow_passthrough(app, "Command and arguments to execute remotely after `--`")
@@ -61,28 +237,59 @@ pub fn main() -> i64
     }
     let mount_dir = cli_get(m, "mount")
     let stub_path = cli_get(m, "stub")
+    let remote_stub_opt = cli_get(m, "remote-stub")
+    let push_stub_opt = cli_get(m, "push-stub")
+    let force_tty = cli_has(m, "tty")
     let target = cli_get(m, "target")
     let local_mode = cli_has(m, "local")
-    let cmd = cli_passthrough_cmd(m)
-    let cmd_args = cli_passthrough_args(m)
-    if stub_path.len() > 0 {
-        let hello = bytes_from_str(f"fore:stdio:mount={mount_dir}")
-        let ack = mux_stdio_roundtrip(stub_path, "--stdio", 1, hello)
-        let ack_str = ack.to_str()
-        if ack_str.contains("fore:stdio:mount=") == 1 {
-            let _ = str_print(f"fore: live stdio back9-mux verified ({ack_str})")
-            return 0
+    let raw_argv = fore_collect_passthrough_argv()
+    var cmd = ""
+    let cmd_args_svec = svec_new()
+    if svec_len(raw_argv) > 0 {
+        cmd = svec_get(raw_argv, 0)
+        var i = 1
+        while i < svec_len(raw_argv) {
+            let _ = svec_push(cmd_args_svec, svec_get(raw_argv, i))
+            i = i + 1
         }
-        let _ = eprint_str("fore error: stdio back9-mux handshake failed")
-        return 1
+    }
+    let use_pty = force_tty
+    if stub_path.len() > 0 {
+        if cmd.len() == 0 {
+            let hello = bytes_from_str(f"fore:stdio:mount={mount_dir}")
+            let ack = mux_stdio_roundtrip(stub_path, "--stdio", 1, hello)
+            let ack_str = ack.to_str()
+            if ack_str.contains("fore:stdio:mount=") == 1 {
+                let _ = str_print(f"fore: live stdio back9-mux verified ({ack_str})")
+                return 0
+            }
+            let _ = eprint_str("fore error: stdio back9-mux handshake failed")
+            return 1
+        }
+        let sargs = svec_new()
+        let _ = svec_push(sargs, "--mode")
+        let _ = svec_push(sargs, "fore")
+        let _ = svec_push(sargs, "--stdio")
+        var sh = -1
+        trusted {
+            sh = proc_spawn(stub_path, sargs, "", svec_new())
+        }
+        if sh < 0 {
+            let _ = eprint_str(f"fore error: failed to spawn stub `{stub_path}`")
+            return 1
+        }
+        return fore_run_mux_session(sh, mount_dir, cmd, cmd_args_svec, use_pty)
     }
     if local_mode == 0 && target.len() > 0 && cmd.len() > 0 {
-        let _ = str_print(f"fore: dialing ssh target `{target}` -> `{cmd} {cmd_args}`")
-        trusted {
-            return proc_exec_code("ssh", f"-T -o BatchMode=yes {target} {cmd} {cmd_args}")
+        let h = mux_ssh_spawn_stub(target, "0.2.0", "fore", remote_stub_opt, push_stub_opt)
+        if h < 0 {
+            let _ = eprint_str(f"fore error: failed to spawn/bootstrap ssh to `{target}`")
+            return 1
         }
+        return fore_run_mux_session(h, mount_dir, cmd, cmd_args_svec, use_pty)
     }
-    let res = fore_run_local(mount_dir, cmd, cmd_args)
+    let legacy_args = cli_passthrough_args(m)
+    let res = fore_run_local(mount_dir, cmd, legacy_args)
     if res.is_ok() {
         return res.unwrap()
     }

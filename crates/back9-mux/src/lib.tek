@@ -1,8 +1,8 @@
-//! back9-mux — Credit-based multiplexed binary stream framing over a single transport.
+//! back9-mux — Pure-Tektite credit-based multiplexed binary stream framing over any FD transport.
 //!
-//! Stream 0 is the prioritized control channel (handshake, SIGWINCH resize, POSIX signal
-//! forwarding, exit status). Streams 1..N carry `NineP`, `Stdio`, and `NetL3` frames with
-//! per-stream flow-control credits formally verified in `tla/Back9MuxFlowControl.tla`.
+//! Stream 0 is the prioritized control channel (handshake, exec request/ack, SIGWINCH resize,
+//! POSIX signal forwarding, exit status). Streams 1..N carry `NineP`, `Stdio`, and `NetL3`
+//! frames with per-stream flow-control credits formally verified in `tla/Back9MuxFlowControl.tla`.
 //!
 //! ```tek
 //! import std::mux
@@ -13,6 +13,67 @@
 import std::mux
 import std::bytes
 import std::chan
+import std::sys_raw
+
+pub fn mux_kind_control() -> i64 {
+    return 0
+}
+
+pub fn mux_kind_ninep() -> i64 {
+    return 1
+}
+
+pub fn mux_kind_stdio() -> i64 {
+    return 2
+}
+
+pub fn mux_kind_net_l3() -> i64 {
+    return 3
+}
+
+pub fn mux_flag_none() -> i64 {
+    return 0
+}
+
+pub fn mux_flag_stderr() -> i64 {
+    return 1
+}
+
+pub fn mux_flag_eof() -> i64 {
+    return 2
+}
+
+pub fn mux_flag_ack() -> i64 {
+    return 128
+}
+
+pub fn mux_op_handshake() -> i64 {
+    return 1
+}
+
+pub fn mux_op_resize() -> i64 {
+    return 2
+}
+
+pub fn mux_op_signal() -> i64 {
+    return 3
+}
+
+pub fn mux_op_exit() -> i64 {
+    return 4
+}
+
+pub fn mux_op_window() -> i64 {
+    return 5
+}
+
+pub fn mux_op_exec_req() -> i64 {
+    return 6
+}
+
+pub fn mux_op_exec_ack() -> i64 {
+    return 7
+}
 
 pub enum MuxEvent {
     Resize(i64, i64),
@@ -25,6 +86,14 @@ pub struct MuxChannel {
     pub mux_id: i64,
     pub stream_id: i64,
     pub kind: i64,
+}
+
+pub struct WireFrame {
+    pub ok: i64,
+    pub stream_id: i64,
+    pub kind: i64,
+    pub flags: i64,
+    pub payload: Bytes,
 }
 
 pub trait Framing {
@@ -70,6 +139,359 @@ pub fn back9_send_framed_u32(ch: MuxChannel, tag: i64, payload_val: i64) -> i64 
     return mux_send_bytes(ch.mux_id, ch.stream_id, b)
 }
 
+pub fn mux_wire_encode(stream_id: i64, kind: i64, flags: i64, payload: Bytes) -> Bytes {
+    let plen = bytes_len(payload)
+    let out = bytes_new()
+    let _ = bytes_push_u32_le(out, plen)
+    let _ = bytes_push_u32_le(out, stream_id)
+    let _ = bytes_push_u8(out, kind)
+    let _ = bytes_push_u8(out, flags)
+    if plen > 0 {
+        let _ = bytes_push_bytes(out, payload)
+    }
+    return out
+}
+
+pub fn mux_wire_write(wfd: i64, stream_id: i64, kind: i64, flags: i64, payload: Bytes) -> i64
+    needs { SysRaw }
+{
+    let frame = mux_wire_encode(stream_id, kind, flags, payload)
+    var rc = -1
+    trusted {
+        rc = fd_write_all(wfd, frame)
+    }
+    return rc
+}
+
+pub fn mux_wire_read_raw(rfd: i64) -> Bytes
+    needs { SysRaw }
+{
+    var hdr = bytes_new()
+    trusted {
+        hdr = fd_read_exact(rfd, 10)
+    }
+    if bytes_len(hdr) < 10 {
+        return bytes_new()
+    }
+    let plen = bytes_read_u32_le(hdr, 0)
+    if plen < 0 || plen > 4194304 {
+        return bytes_new()
+    }
+    let out = bytes_new()
+    let _ = bytes_push_bytes(out, hdr)
+    if plen > 0 {
+        var payload = bytes_new()
+        trusted {
+            payload = fd_read_exact(rfd, plen)
+        }
+        if bytes_len(payload) < plen {
+            return bytes_new()
+        }
+        let _ = bytes_push_bytes(out, payload)
+    }
+    return out
+}
+
+pub fn mux_frame_ok(frame: Bytes) -> i64 {
+    if bytes_len(frame) >= 10 {
+        return 1
+    }
+    return 0
+}
+
+pub fn mux_frame_stream_id(frame: Bytes) -> i64 {
+    if bytes_len(frame) < 10 {
+        return 0
+    }
+    return bytes_read_u32_le(frame, 4)
+}
+
+pub fn mux_frame_kind(frame: Bytes) -> i64 {
+    if bytes_len(frame) < 10 {
+        return 0
+    }
+    return bytes_get_u8(frame, 8)
+}
+
+pub fn mux_frame_flags(frame: Bytes) -> i64 {
+    if bytes_len(frame) < 10 {
+        return 0
+    }
+    return bytes_get_u8(frame, 9)
+}
+
+pub fn mux_frame_payload(frame: Bytes) -> Bytes {
+    let n = bytes_len(frame)
+    if n <= 10 {
+        return bytes_new()
+    }
+    let out = bytes_slice(frame, 10, n)
+    return out
+}
+
+pub fn mux_wire_read(rfd: i64) -> WireFrame
+    needs { SysRaw }
+{
+    let raw = mux_wire_read_raw(rfd)
+    if mux_frame_ok(raw) == 0 {
+        return WireFrame { ok: 0, stream_id: 0, kind: 0, flags: 0, payload: bytes_new() }
+    }
+    return WireFrame { ok: 1, stream_id: mux_frame_stream_id(raw), kind: mux_frame_kind(raw), flags: mux_frame_flags(raw), payload: mux_frame_payload(raw) }
+}
+
+pub fn mux_ctl_encode_u32_2(op: i64, a0: i64, a1: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u8(b, op)
+    let _ = bytes_push_u32_le(b, a0)
+    let _ = bytes_push_u32_le(b, a1)
+    return b
+}
+
+pub fn mux_ctl_op(payload: Bytes) -> i64 {
+    if bytes_len(payload) < 1 {
+        return -1
+    }
+    return bytes_get_u8(payload, 0)
+}
+
+pub fn mux_ctl_arg0(payload: Bytes) -> i64 {
+    if bytes_len(payload) < 5 {
+        return 0
+    }
+    return bytes_read_u32_le(payload, 1)
+}
+
+pub fn mux_ctl_arg1(payload: Bytes) -> i64 {
+    if bytes_len(payload) < 9 {
+        return 0
+    }
+    return bytes_read_u32_le(payload, 5)
+}
+
+pub fn mux_ctl_encode_exec_req(use_pty: i64, rows: i64, cols: i64, cmd: Str, args_svec: StrVec) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u8(b, mux_op_exec_req())
+    let _ = bytes_push_u8(b, use_pty)
+    let _ = bytes_push_u16_le(b, rows)
+    let _ = bytes_push_u16_le(b, cols)
+    let cmd_b = bytes_from_str(cmd)
+    let _ = bytes_push_u16_le(b, bytes_len(cmd_b))
+    let _ = bytes_push_bytes(b, cmd_b)
+    let argc = svec_len(args_svec)
+    let _ = bytes_push_u16_le(b, argc)
+    var i = 0
+    while i < argc {
+        let a = svec_get(args_svec, i)
+        let ab = bytes_from_str(a)
+        let _ = bytes_push_u16_le(b, bytes_len(ab))
+        let _ = bytes_push_bytes(b, ab)
+        i = i + 1
+    }
+    return b
+}
+
+pub fn mux_ctl_decode_exec_pty(payload: Bytes) -> i64 {
+    if bytes_len(payload) < 6 {
+        return 0
+    }
+    return bytes_get_u8(payload, 1)
+}
+
+pub fn mux_ctl_decode_exec_rows(payload: Bytes) -> i64 {
+    if bytes_len(payload) < 6 {
+        return 24
+    }
+    return bytes_read_u16_le(payload, 2)
+}
+
+pub fn mux_ctl_decode_exec_cols(payload: Bytes) -> i64 {
+    if bytes_len(payload) < 6 {
+        return 80
+    }
+    return bytes_read_u16_le(payload, 4)
+}
+
+pub fn mux_ctl_decode_exec_cmd(payload: Bytes) -> Str {
+    let n = bytes_len(payload)
+    if n < 8 {
+        return ""
+    }
+    let clen = bytes_read_u16_le(payload, 6)
+    if clen <= 0 || 8 + clen > n {
+        return ""
+    }
+    return bytes_to_str(bytes_slice(payload, 8, 8 + clen))
+}
+
+pub fn mux_ctl_decode_exec_args(payload: Bytes) -> StrVec {
+    let sv = svec_new()
+    let n = bytes_len(payload)
+    if n < 10 {
+        return sv
+    }
+    let clen = bytes_read_u16_le(payload, 6)
+    var off = 8 + clen
+    if off + 2 > n {
+        return sv
+    }
+    let argc = bytes_read_u16_le(payload, off)
+    off = off + 2
+    var i = 0
+    while i < argc && off + 2 <= n {
+        let alen = bytes_read_u16_le(payload, off)
+        off = off + 2
+        if off + alen > n {
+            break
+        }
+        let s = bytes_to_str(bytes_slice(payload, off, off + alen))
+        let _ = svec_push(sv, s)
+        off = off + alen
+        i = i + 1
+    }
+    return sv
+}
+
+pub fn mux_ctl_encode_exec_ack(mount_tier: i64, mount_dir: Str) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u8(b, mux_op_exec_ack())
+    let _ = bytes_push_u8(b, mount_tier)
+    let db = bytes_from_str(mount_dir)
+    let _ = bytes_push_u16_le(b, bytes_len(db))
+    let _ = bytes_push_bytes(b, db)
+    return b
+}
+
+pub fn mux_ctl_decode_exec_ack_tier(payload: Bytes) -> i64 {
+    if bytes_len(payload) < 4 {
+        return 0
+    }
+    return bytes_get_u8(payload, 1)
+}
+
+pub fn mux_ctl_decode_exec_ack_dir(payload: Bytes) -> Str {
+    let n = bytes_len(payload)
+    if n < 4 {
+        return ""
+    }
+    let dlen = bytes_read_u16_le(payload, 2)
+    if dlen <= 0 || 4 + dlen > n {
+        return ""
+    }
+    return bytes_to_str(bytes_slice(payload, 4, 4 + dlen))
+}
+
+pub fn mux_ssh_bootstrap_cmd(version: Str, mode: Str, remote_stub: Str) -> Str {
+    if remote_stub.len() > 0 {
+        return f"exec \"{remote_stub}\" --mode {mode} --stdio"
+    }
+    let url = f"https://static.g7c.us/back9/{version}/bin"
+    let s1 = f"set -eu; if c=$(command -v back9-stub 2>/dev/null) && [ \"$(\"$c\" --version 2>/dev/null || true)\" = \"back9-stub {version}\" ]; then exec \"$c\" --mode {mode} --stdio; fi; "
+    let s2 = f"p=\"$HOME/.cache/back9/back9-stub-{version}\"; if [ ! -x \"$p\" ]; then mkdir -p \"$HOME/.cache/back9\"; "
+    let s3 = "a=$(uname -m); case \"$a\" in x86_64|amd64) s=x86_64-linux;; aarch64|arm64) s=aarch64-linux;; *) echo \"back9: unsupported arch: $a\" >&2; exit 1;; esac; "
+    let s4 = f"t=\"$p.tmp.$$\"; h=\"$p.sha.$$\"; trap 'rm -f \"$t\" \"$h\"' EXIT; "
+    let s5 = f"if command -v curl >/dev/null 2>&1; then curl -fsSL \"{url}/$s/back9-stub\" -o \"$t\" >&2 && curl -fsSL \"{url}/$s/back9-stub.sha256\" -o \"$h\" >&2; elif command -v wget >/dev/null 2>&1; then wget -qO \"$t\" \"{url}/$s/back9-stub\" >&2 && wget -qO \"$h\" \"{url}/$s/back9-stub.sha256\" >&2; else echo 'back9: need curl or wget (or use --push-stub)' >&2; exit 1; fi; "
+    let s6 = "want=$(awk '{print $1}' \"$h\"); if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum \"$t\" | awk '{print $1}'); elif command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 \"$t\" | awk '{print $1}'); elif command -v openssl >/dev/null 2>&1; then got=$(openssl dgst -sha256 \"$t\" | awk '{print $NF}'); else echo 'back9: need sha256sum, shasum, or openssl' >&2; exit 1; fi; "
+    let s7 = f"[ -n \"$want\" ] && [ \"$want\" = \"$got\" ] || {{ echo 'back9: sha256 mismatch for back9-stub' >&2; exit 1; }}; chmod +x \"$t\"; mv \"$t\" \"$p\"; rm -f \"$h\"; trap - EXIT; fi; exec \"$p\" --mode {mode} --stdio"
+    return f"{s1}{s2}{s3}{s4}{s5}{s6}{s7}"
+}
+
+pub fn mux_ssh_push_stub(target: Str, local_stub_path: Str, version: Str) -> Str
+    needs { SysRaw }
+{
+    var lfd = -1
+    trusted {
+        lfd = fd_open(local_stub_path, 524288, 0)
+    }
+    if lfd < 0 {
+        return ""
+    }
+    let script = f"set -eu; mkdir -p \"$HOME/.cache/back9\"; p=\"$HOME/.cache/back9/back9-stub-{version}-pushed-$$\"; cat > \"$p.tmp\"; chmod +x \"$p.tmp\"; mv \"$p.tmp\" \"$p\"; printf '%s' \"$p\""
+    let args = svec_new()
+    let _ = svec_push(args, "-T")
+    let _ = svec_push(args, "-o")
+    let _ = svec_push(args, "BatchMode=yes")
+    let _ = svec_push(args, "-o")
+    let _ = svec_push(args, "ServerAliveInterval=15")
+    let _ = svec_push(args, target)
+    let _ = svec_push(args, script)
+    var h = -1
+    trusted {
+        h = proc_spawn("ssh", args, "", svec_new())
+    }
+    if h < 0 {
+        trusted {
+            let _ = fd_close(lfd)
+        }
+        return ""
+    }
+    var out_b = bytes_new()
+    var err_b = bytes_new()
+    trusted {
+        let wfd = proc_stdin_fd(h)
+        let ofd = proc_stdout_fd(h)
+        let efd = proc_stderr_fd(h)
+        while true {
+            let chunk = fd_read(lfd, 32768)
+            if bytes_len(chunk) == 0 {
+                break
+            }
+            if fd_write_all(wfd, chunk) < 0 {
+                break
+            }
+        }
+        let _ = fd_close(lfd)
+        let _ = proc_close_stdin(h)
+        while true {
+            let c = fd_read(ofd, 4096)
+            if bytes_len(c) == 0 {
+                break
+            }
+            let _ = bytes_push_bytes(out_b, c)
+        }
+        while true {
+            let ec = fd_read(efd, 4096)
+            if bytes_len(ec) == 0 {
+                break
+            }
+            let _ = bytes_push_bytes(err_b, ec)
+        }
+    }
+    let rc = proc_wait(h)
+    if rc != 0 {
+        if bytes_len(err_b) > 0 {
+            let _ = eprint_str(bytes_to_str(err_b).trim())
+        }
+        return ""
+    }
+    return bytes_to_str(out_b).trim()
+}
+
+pub fn mux_ssh_spawn_stub(target: Str, version: Str, mode: Str, remote_stub: Str, push_stub: Str) -> i64
+    needs { SysRaw }
+{
+    var rstub = remote_stub
+    if push_stub.len() > 0 {
+        rstub = mux_ssh_push_stub(target, push_stub, version)
+        if rstub.len() == 0 {
+            return -1
+        }
+    }
+    let cmd = mux_ssh_bootstrap_cmd(version, mode, rstub)
+    let ssh_args = svec_new()
+    let _ = svec_push(ssh_args, "-T")
+    let _ = svec_push(ssh_args, "-o")
+    let _ = svec_push(ssh_args, "BatchMode=yes")
+    let _ = svec_push(ssh_args, "-o")
+    let _ = svec_push(ssh_args, "ServerAliveInterval=15")
+    let _ = svec_push(ssh_args, target)
+    let _ = svec_push(ssh_args, cmd)
+    var h = -1
+    trusted {
+        h = proc_spawn("ssh", ssh_args, "", svec_new())
+    }
+    return h
+}
+
 test "back9_mux_control_priority_and_enum_match" {
     let m = mux_new()
     let ninep = back9_open_channel(m, 1, 8)
@@ -93,4 +515,47 @@ test "back9_mux_control_priority_and_enum_match" {
     let _ = chan_send(c2, 99)
     assert_eq(chan_select2(c1, c2), 2)
     assert_eq(chan_recv(c2), 99)
+}
+
+test "back9_mux_wire_socketpair_and_exec_codec" {
+    var pair_id = -1
+    var lfd = -1
+    var rfd = -1
+    trusted {
+        pair_id = fd_socketpair()
+        lfd = fd_pair_left(pair_id)
+        rfd = fd_pair_right(pair_id)
+    }
+    assert_gt(lfd, 0)
+    assert_gt(rfd, 0)
+    let args = svec_new()
+    let _ = svec_push(args, "-c")
+    let _ = svec_push(args, "echo 'hello world'")
+    let req = mux_ctl_encode_exec_req(1, 40, 120, "sh", args)
+    let w = mux_wire_write(lfd, 0, mux_kind_control(), 0, req)
+    assert_gt(w, 10)
+    let got = mux_wire_read(rfd)
+    assert_eq(got.ok, 1)
+    assert_eq(got.stream_id, 0)
+    assert_eq(got.kind, 0)
+    assert_eq(mux_ctl_op(got.payload), mux_op_exec_req())
+    assert_eq(mux_ctl_decode_exec_pty(got.payload), 1)
+    assert_eq(mux_ctl_decode_exec_rows(got.payload), 40)
+    assert_eq(mux_ctl_decode_exec_cols(got.payload), 120)
+    assert_str_eq(mux_ctl_decode_exec_cmd(got.payload), "sh")
+    let dargs = mux_ctl_decode_exec_args(got.payload)
+    assert_eq(svec_len(dargs), 2)
+    assert_str_eq(svec_get(dargs, 0), "-c")
+    assert_str_eq(svec_get(dargs, 1), "echo 'hello world'")
+    let ack = mux_ctl_encode_exec_ack(2, "/tmp/back9-123")
+    let _ = mux_wire_write(rfd, 0, mux_kind_control(), mux_flag_ack(), ack)
+    let got_ack = mux_wire_read(lfd)
+    assert_eq(got_ack.ok, 1)
+    assert_eq(got_ack.flags, 128)
+    assert_eq(mux_ctl_decode_exec_ack_tier(got_ack.payload), 2)
+    assert_str_eq(mux_ctl_decode_exec_ack_dir(got_ack.payload), "/tmp/back9-123")
+    trusted {
+        let _ = fd_close(lfd)
+        let _ = fd_close(rfd)
+    }
 }

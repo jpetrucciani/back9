@@ -2,8 +2,12 @@
 
 `hook` tunnels Layer-3 IPv4/UDP and IPv4/TCP traffic across a `back9-mux` `NetL3` stream (channel kind `3`), verifies RFC 1071 IPv4 header checksums, runs userspace TCP/UDP egress forwarding without requiring `CAP_NET_ADMIN` on the remote side, and generates an isolated `resolv.conf`.
 
-::: info `v0.1.0` status
-`--local` verification mode (userns + `/dev/net/tun` probing, live `back9-mux` `NetL3` TCP framing, RFC 1071 IPv4/UDP verification, zero-`CAP_NET_ADMIN` userspace TCP/UDP egress roundtrips, and `--resolv-dir` generation) is live today. `<target>` (`k8s://<ns>/<pod>` / `ssh://<host>`) is parsed for CLI stability while remote `tun0` forwarding is wired up.
+::: tip End-to-end `hook` is live
+`hook <target> -- <cmd...>` (SSH or `k8s://<ns>/<pod>`) and local two-process mode (`hook --stub <path> -- <cmd...>`) both run the full pure-`.tek` stack: an unprivileged local `CLONE_NEWUSER|CLONE_NEWNET|CLONE_NEWNS` sandbox with `tun0` (`10.200.0.2/24`, default route via `10.200.0.1`), a private bind-mounted `/etc/resolv.conf`, and raw IPv4/UDP/TCP/DNS packet tunneling over `back9-mux` Stream 3 to zero-`CAP_NET_ADMIN` userspace egress on `back9-stub`.
+:::
+
+::: info Platform note
+Live `tun0` network-namespace isolation (`CLONE_NEWUSER|CLONE_NEWNET` + `/dev/net/tun`) is **Linux-only** on the local side (`fore` and `wedge` work from both macOS and Linux). On `aarch64-darwin`, `hook` builds cleanly and supports `--local` L3/egress verification mode.
 :::
 
 ## How It Works
@@ -33,18 +37,40 @@ hook [OPTIONS] [TARGET] [-- <COMMAND>...]
 
 ## Options
 
-| Flag                 | Short | Env         | Default                             | Description                                          |
-| -------------------- | ----- | ----------- | ----------------------------------- | ---------------------------------------------------- |
-| `--dns <ip>`         | `-d`  | `BACK9_DNS` | `10.200.0.1`                        | Isolated nameserver IP for `tun0` `resolv.conf`      |
-| `--query <name>`     | `-q`  | —           | `A:postgres.prod.svc.cluster.local` | Probe DNS/service query for L3 verification          |
-| `--resolv-dir <dir>` | `-r`  | —           | `""`                                | Directory to write isolated `resolv.conf`            |
-| `--local`            | `-l`  | —           | `false`                             | Run in local loopback L3 verification mode           |
-| `<target>`           | —     | —           | `""`                                | Remote target (`k8s://<ns>/<pod>` or `ssh://<host>`) |
-| `-- <cmd...>`        | —     | —           | —                                   | Local command to execute inside borrowed `/net`      |
+| Flag                   | Short | Env          | Default                                  | Description                                                                    |
+| ---------------------- | ----- | ------------ | ---------------------------------------- | ------------------------------------------------------------------------------ |
+| `--dns <ip>`           | `-d`  | `BACK9_DNS`  | `10.200.0.1`                             | Isolated nameserver IP for `tun0` `resolv.conf`                                |
+| `--query <name>`       | `-q`  | —            | `A:postgres.prod.svc.cluster.local`      | Probe DNS/service query for `--local` L3 verification                          |
+| `--resolv-dir <dir>`   | `-r`  | —            | `""`                                     | Directory to write isolated `resolv.conf`                                      |
+| `--stub <path>`        | `-s`  | `BACK9_STUB` | `""`                                     | Path to local `back9-stub` binary for live two-process `tun0` + `NetL3` egress |
+| `--remote-stub <path>` | `-R`  | —            | `""`                                     | Path to `back9-stub` on remote SSH target (auto-bootstrapped if omitted)       |
+| `--push-stub <path>`   | `-P`  | —            | `""`                                     | Upload a local Linux `back9-stub` over SSH stdin (air-gapped/dev hosts)        |
+| `--container <name>`   | `-c`  | —            | `app`                                    | Target Kubernetes container name for `k8s://` targets                          |
+| `--image <ref>`        | `-i`  | —            | `ghcr.io/jpetrucciani/back9-stub:v0.2.0` | EphemeralContainer image containing `/back9-stub` for `k8s://` targets         |
+| `--ephemeral <name>`   | `-e`  | —            | `""`                                     | Attach to an already-running ephemeral container name                          |
+| `--kubeconfig <path>`  | `-k`  | —            | `$KUBECONFIG` / `~/.kube/config`         | Path to kubeconfig file for `k8s://` targets                                   |
+| `--local`              | `-l`  | —            | `false`                                  | Run in local loopback L3 verification mode                                     |
+| `<target>`             | —     | —            | `""`                                     | Remote target (`ssh://<host>`, `user@host`, or `k8s://<ns>/<pod>`)             |
+| `-- <cmd...>`          | —     | —            | —                                        | Local command to execute inside borrowed `/net`                                |
 
 Shared flags (`-h`/`--help`, `-V`/`--version`, `--completions <shell>`, `--manpage`, `--mcp-serve`) are available on every `back9` binary.
 
-## Example
+## Examples
+
+### Borrow a Remote SSH Host or Kubernetes Pod's `/net`
+
+```bash
+# Borrow a bastion/VPC host's network + DNS for one command:
+hook user@vpc-bastion -- curl -fsS http://internal.service.local/healthz
+
+# Borrow a Kubernetes pod's CoreDNS + ClusterIP network for one command:
+hook k8s://prod/web-0 -- psql postgres://postgres.prod.svc.cluster.local/app
+
+# Local two-process tun0 + userspace egress test:
+hook --stub "$(command -v back9-stub)" -- cat /etc/resolv.conf
+```
+
+### Local Loopback Verification Mode
 
 ```bash
 hook --local \
@@ -54,9 +80,6 @@ hook --local \
   -- echo "inside hooked netns"
 
 cat /tmp/hook-resolv/resolv.conf
-# # Generated by back9 hook
-# nameserver 10.200.0.1
-# options ndots:2
 rm -rf /tmp/hook-resolv
 ```
 

@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -100,7 +101,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jpetrucciani/actions/jix/setup@1352f18e906f579aeec66e53b555702925dc19ac
+      - uses: jpetrucciani/actions/jix/setup@aaf469cd65397ed39d7df4bf7591a7bc151e9aeb
         with:
           cache: true
 
@@ -315,3 +316,60 @@ jobs:
             --body "latest.txt" \
             --content-type "text/plain; charset=utf-8" \
             --cache-control "public, max-age=60"
+
+  publish-container:
+    name: Publish ghcr.io/jpetrucciani/back9-stub (FROM scratch)
+    needs: [check, build]
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download Linux static back9-stub artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: static
+          pattern: static-*-linux
+
+      - name: Stage multi-arch FROM scratch build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ctx/amd64 ctx/arm64 ctx/empty_tmp ctx/empty_nix_store
+          cp static/static-x86_64-linux/back9-stub ctx/amd64/back9-stub
+          cp static/static-aarch64-linux/back9-stub ctx/arm64/back9-stub
+          chmod +x ctx/amd64/back9-stub ctx/arm64/back9-stub
+          cat <<'EOF' > ctx/Dockerfile
+          FROM scratch
+          ARG TARGETARCH
+          COPY --chmod=1777 empty_tmp /tmp
+          COPY --chmod=0755 empty_nix_store /nix/store
+          COPY ${TARGETARCH}/back9-stub /back9-stub
+          ENTRYPOINT ["/back9-stub"]
+          EOF
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch FROM scratch back9-stub image
+        uses: docker/build-push-action@v6
+        with:
+          context: ctx
+          file: ctx/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/jpetrucciani/back9-stub:${{ needs.check.outputs.tag }}
+            ghcr.io/jpetrucciani/back9-stub:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.check.outputs.version }}
+            org.opencontainers.image.licenses=MIT

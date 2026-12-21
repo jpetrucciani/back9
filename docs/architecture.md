@@ -1,6 +1,6 @@
 # Architecture
 
-`back9` is organized as a single Tektite workspace ([tektite.toml](../tektite.toml)) with three shared internal library crates and four thin binary entrypoints.
+`back9` is organized as a single Tektite workspace ([tektite.toml](../tektite.toml)) with four shared internal library crates and four thin binary entrypoints.
 
 ## Wire & Transport Overview
 
@@ -18,20 +18,21 @@
 
 ## Workspace Crates
 
-| Crate           | Path                                                              | Responsibility                                                                                                                                                             |
-| --------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`back9-mux`** | [`crates/back9-mux/src/lib.tek`](../crates/back9-mux/src/lib.tek) | Credit-based binary stream multiplexer (`NineP` = 1, `Stdio` = 2, `NetL3` = 3) with prioritized Stream 0 control channel (`MuxEvent::Resize`, `Signal`, `Exit`, `Closed`). |
-| **`back9-9p`**  | [`crates/back9-9p/src/lib.tek`](../crates/back9-9p/src/lib.tek)   | `9P2000.L` (`v9fs`) server providers for `fore` (confined `LocalFS`) and `wedge` (read-only Nix closure filter), plus canonical `v9fs` mount command formatting.           |
-| **`back9-net`** | [`crates/back9-net/src/lib.tek`](../crates/back9-net/src/lib.tek) | Verified IPv4/UDP L3 packet construction, RFC 6455 WebSocket text framing, and Kubernetes `EphemeralContainers` JSON patch builder.                                        |
+| Crate            | Path                                                                | Responsibility                                                                                                                                                                                                                                                                                    |
+| ---------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`back9-mux`**  | [`crates/back9-mux/src/lib.tek`](../crates/back9-mux/src/lib.tek)   | Binary wire framing (`u32 len \| u32 stream_id \| u8 kind \| u8 flags`), credit-based multiplexer (`NineP` = 1, `Stdio` = 2, `NetL3` = 3), and prioritized Stream 0 control (`ExecReq`/`ExecAck`/`Resize`/`Signal`/`Exit`).                                                                       |
+| **`back9-9p`**   | [`crates/back9-9p/src/lib.tek`](../crates/back9-9p/src/lib.tek)     | Pure-`.tek` writable `9P2000.L` (`v9fs`) server (`LocalFS` with `sys_resolve_beneath_path` confinement + read-only `NixStore` closure filter) and wire request builders.                                                                                                                          |
+| **`back9-fuse`** | [`crates/back9-fuse/src/lib.tek`](../crates/back9-fuse/src/lib.tek) | Pure-`.tek` Linux `/dev/fuse` 7.x userspace filesystem bridge translating kernel VFS opcodes (`LOOKUP`, `GETATTR`, `SETATTR`, `OPEN`, `CREATE`, `READ`, `WRITE`, `READDIR`, `MKDIR`, `UNLINK`, `RENAME`, `SYMLINK`, `READLINK`, `LINK`, `FSYNC`, `STATFS`) into `9P2000.L` RPCs over `back9-mux`. |
+| **`back9-net`**  | [`crates/back9-net/src/lib.tek`](../crates/back9-net/src/lib.tek)   | Pure-`.tek` `$KUBECONFIG` parser, HTTPS/mTLS Kubernetes API client, RFC 6455 WebSocket (`v4.channel.k8s.io`) transport, and zero-`CAP_NET_ADMIN` userspace IPv4/TCP/UDP L3 egress engine.                                                                                                         |
 
 ## Binaries
 
-| Binary           | Entrypoint                                      | Crates Used                          | Static Linux Size |
-| ---------------- | ----------------------------------------------- | ------------------------------------ | ----------------: |
-| **`fore`**       | [`bins/fore.tek`](../bins/fore.tek)             | `back9-mux`, `back9-9p`              |          ~821 KiB |
-| **`wedge`**      | [`bins/wedge.tek`](../bins/wedge.tek)           | `back9-mux`, `back9-9p`, `back9-net` |          ~813 KiB |
-| **`hook`**       | [`bins/hook.tek`](../bins/hook.tek)             | `back9-mux`, `back9-net`             |          ~781 KiB |
-| **`back9-stub`** | [`bins/back9_stub.tek`](../bins/back9_stub.tek) | `back9-mux`, `back9-9p`, `back9-net` |          ~709 KiB |
+| Binary           | Entrypoint                                      | Crates Used                                        | Static Linux Size |
+| ---------------- | ----------------------------------------------- | -------------------------------------------------- | ----------------: |
+| **`fore`**       | [`bins/fore.tek`](../bins/fore.tek)             | `back9-mux`, `back9-9p`                            |          ~958 KiB |
+| **`wedge`**      | [`bins/wedge.tek`](../bins/wedge.tek)           | `back9-mux`, `back9-9p`, `back9-net`               |          ~2.5 MiB |
+| **`hook`**       | [`bins/hook.tek`](../bins/hook.tek)             | `back9-mux`, `back9-net`                           |          ~2.4 MiB |
+| **`back9-stub`** | [`bins/back9_stub.tek`](../bins/back9_stub.tek) | `back9-mux`, `back9-9p`, `back9-fuse`, `back9-net` |          ~982 KiB |
 
 ## Flow-Control Design
 

@@ -1,6 +1,6 @@
 # `back9-stub` — Tiny Static Remote Sidecar
 
-`back9-stub` is a self-contained static binary (**~709 KiB** stripped on `x86_64-linux`) designed to run on remote build hosts or inside scratch/distroless Kubernetes pods with zero open listening ports and zero background daemon.
+`back9-stub` is a self-contained static binary (**~982 KiB** stripped on `x86_64-linux`) designed to run on remote build hosts or inside literal `FROM scratch` / distroless Kubernetes pods with zero open listening ports, zero background daemon, and zero `/bin/sh` dependency in `wedge` and `hook` modes. Multi-arch (`linux/amd64`, `linux/arm64`) `FROM scratch` OCI images are published at `ghcr.io/jpetrucciani/back9-stub`.
 
 ## How It Works
 
@@ -23,7 +23,7 @@ Instead of shipping three separate remote agents for `fore`, `wedge`, and `hook`
                                          • hook:  userspace TCP/UDP NetL3 egress
 ```
 
-1. **Zero ports, zero daemon:** In `--stdio` mode, `back9-stub` speaks binary `back9-mux` directly over `stdin` and `stdout` (`mux_serve_stdio`). Its lifetime is strictly tied to the parent `ssh -T` or Kubernetes `/exec` connection — when the pipe closes, `back9-stub` exits cleanly.
+1. **Zero ports, zero daemon:** In `--stdio` mode, `back9-stub` speaks binary `back9-mux` directly over `stdin` and `stdout` — serving both live `fore` FUSE+9P sessions (`ControlOp::ExecReq`) and handshake roundtrips. Its lifetime is strictly tied to the parent `ssh -T` or Kubernetes `/exec` connection — when the pipe closes, `back9-stub` unmounts its private namespace and exits cleanly.
 2. **One binary, three modes:** `--mode fore|wedge|hook` (or `BACK9_MODE`) selects the active role while reusing the same `back9-mux`, `back9-9p`, and `back9-net` wire machinery.
 3. **Graceful mount-tier fallback:** Rather than failing when a container drops `CAP_SYS_ADMIN` or lacks kernel `v9fs`, `back9-stub` probes host capabilities at startup and negotiates down from Tier 1 (`unshare` + `mount(2)` `9p`) to Tier 2 (`/dev/fuse`) to Tier 3 (zero-privilege closure materialization into writable storage).
 
@@ -35,11 +35,12 @@ back9-stub [OPTIONS]
 
 ## Options
 
-| Flag            | Short | Env          | Default | Description                                           |
-| --------------- | ----- | ------------ | ------- | ----------------------------------------------------- |
-| `--mode <mode>` | `-m`  | `BACK9_MODE` | `fore`  | Operating mode (`fore`, `wedge`, `hook`)              |
-| `--root <dir>`  | `-r`  | —            | `$PWD`  | Root directory to serve                               |
-| `--stdio`       | `-s`  | —            | `false` | Serve binary `back9-mux` directly on `stdin`/`stdout` |
+| Flag            | Short | Env          | Default | Description                                                                    |
+| --------------- | ----- | ------------ | ------- | ------------------------------------------------------------------------------ |
+| `--mode <mode>` | `-m`  | `BACK9_MODE` | `fore`  | Operating mode (`fore`, `wedge`, `hook`)                                       |
+| `--root <dir>`  | `-r`  | —            | `$PWD`  | Root directory to serve                                                        |
+| `--stdio`       | `-s`  | —            | `false` | Serve binary `back9-mux` directly on `stdin`/`stdout`                          |
+| `--tier3`       | `-3`  | —            | `false` | Force Tier-3 zero-privilege `9P2000.L` closure materialization in `wedge` mode |
 
 Shared flags (`-h`/`--help`, `-V`/`--version`, `--completions <shell>`, `--manpage`, `--mcp-serve`) are available on every `back9` binary.
 

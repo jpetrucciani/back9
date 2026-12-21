@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jpetrucciani/actions/tektite/setup@1352f18e906f579aeec66e53b555702925dc19ac
+      - uses: jpetrucciani/actions/tektite/setup@aaf469cd65397ed39d7df4bf7591a7bc151e9aeb
         with:
           cache: true
 
@@ -76,7 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jpetrucciani/actions/jix/setup@1352f18e906f579aeec66e53b555702925dc19ac
+      - uses: jpetrucciani/actions/jix/setup@aaf469cd65397ed39d7df4bf7591a7bc151e9aeb
         with:
           cache: true
 

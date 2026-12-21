@@ -1,7 +1,8 @@
-//! back9-9p — 9P2000.L (Linux `v9fs` dialect) server & providers for `fore` and `wedge`.
+//! back9-9p — Pure-Tektite writable 9P2000.L (Linux `v9fs` dialect) server & wire codec.
 //!
-//! Enforces strict root confinement via `sys_resolve_beneath` so remote workloads cannot
-//! traverse outside the mounted `$PWD` or Nix closure.
+//! Enforces strict root confinement via `sys_resolve_beneath_path` so remote workloads cannot
+//! traverse outside the mounted `$PWD` or Nix closure. Supports full read/write POSIX operations
+//! for `fore` (`LocalFS`) and read-only closure-filtered serving for `wedge` (`NixStore`).
 //!
 //! ```tek
 //! trusted {
@@ -11,6 +12,164 @@
 //! ```
 import std::ninep_l
 import std::sys_raw
+import std::bytes
+import std::fs
+
+pub fn ninep_tstatfs() -> i64 {
+    return 8
+}
+
+pub fn ninep_rstatfs() -> i64 {
+    return 9
+}
+
+pub fn ninep_rerror() -> i64 {
+    return 7
+}
+
+pub fn ninep_tlopen() -> i64 {
+    return 12
+}
+
+pub fn ninep_rlopen() -> i64 {
+    return 13
+}
+
+pub fn ninep_tlcreate() -> i64 {
+    return 14
+}
+
+pub fn ninep_rlcreate() -> i64 {
+    return 15
+}
+
+pub fn ninep_tsymlink() -> i64 {
+    return 16
+}
+
+pub fn ninep_rsymlink() -> i64 {
+    return 17
+}
+
+pub fn ninep_treadlink() -> i64 {
+    return 22
+}
+
+pub fn ninep_rreadlink() -> i64 {
+    return 23
+}
+
+pub fn ninep_tgetattr() -> i64 {
+    return 24
+}
+
+pub fn ninep_rgetattr() -> i64 {
+    return 25
+}
+
+pub fn ninep_tsetattr() -> i64 {
+    return 26
+}
+
+pub fn ninep_rsetattr() -> i64 {
+    return 27
+}
+
+pub fn ninep_treaddir() -> i64 {
+    return 40
+}
+
+pub fn ninep_rreaddir() -> i64 {
+    return 41
+}
+
+pub fn ninep_tfsync() -> i64 {
+    return 50
+}
+
+pub fn ninep_rfsync() -> i64 {
+    return 51
+}
+
+pub fn ninep_tlink() -> i64 {
+    return 70
+}
+
+pub fn ninep_rlink() -> i64 {
+    return 71
+}
+
+pub fn ninep_tmkdir() -> i64 {
+    return 72
+}
+
+pub fn ninep_rmkdir() -> i64 {
+    return 73
+}
+
+pub fn ninep_trenameat() -> i64 {
+    return 74
+}
+
+pub fn ninep_rrenameat() -> i64 {
+    return 75
+}
+
+pub fn ninep_tunlinkat() -> i64 {
+    return 76
+}
+
+pub fn ninep_runlinkat() -> i64 {
+    return 77
+}
+
+pub fn ninep_tversion() -> i64 {
+    return 100
+}
+
+pub fn ninep_rversion() -> i64 {
+    return 101
+}
+
+pub fn ninep_tattach() -> i64 {
+    return 104
+}
+
+pub fn ninep_rattach() -> i64 {
+    return 105
+}
+
+pub fn ninep_twalk() -> i64 {
+    return 110
+}
+
+pub fn ninep_rwalk() -> i64 {
+    return 111
+}
+
+pub fn ninep_tread() -> i64 {
+    return 116
+}
+
+pub fn ninep_rread() -> i64 {
+    return 117
+}
+
+pub fn ninep_twrite() -> i64 {
+    return 118
+}
+
+pub fn ninep_rwrite() -> i64 {
+    return 119
+}
+
+pub fn ninep_tclunk() -> i64 {
+    return 120
+}
+
+pub fn ninep_rclunk() -> i64 {
+    return 121
+}
 
 pub fn back9_v9fs_mount_cmd(host: Str, port: i64, mountpoint: Str) -> Str
     needs { SysRaw }
@@ -32,6 +191,1195 @@ pub fn back9_start_nix_closure(store_root: Str, allowed_csv: Str) -> i64 {
     return ninep_l_serve_nix_closure(store_root, allowed_csv)
 }
 
+pub fn ninep_push_str(b: Bytes, s: Str) -> i64 {
+    let sb = bytes_from_str(s)
+    let _ = bytes_push_u16_le(b, bytes_len(sb))
+    if bytes_len(sb) > 0 {
+        let _ = bytes_push_bytes(b, sb)
+    }
+    return 0
+}
+
+pub fn ninep_read_str(b: Bytes, off: i64) -> Str {
+    let n = bytes_len(b)
+    if off + 2 > n {
+        return ""
+    }
+    let slen = bytes_read_u16_le(b, off)
+    if slen <= 0 || off + 2 + slen > n {
+        return ""
+    }
+    return bytes_to_str(bytes_slice(b, off + 2, off + 2 + slen))
+}
+
+pub fn ninep_next_str_off(b: Bytes, off: i64) -> i64 {
+    let n = bytes_len(b)
+    if off + 2 > n {
+        return n
+    }
+    let slen = bytes_read_u16_le(b, off)
+    return off + 2 + slen
+}
+
+pub fn ninep_mode_qtype(mode: i64) -> i64 {
+    let ftype = mode & 61440
+    if ftype == 16384 {
+        return 128
+    }
+    if ftype == 40960 {
+        return 2
+    }
+    return 0
+}
+
+pub fn ninep_mode_dtype(mode: i64) -> i64 {
+    let ftype = mode & 61440
+    if ftype == 16384 {
+        return 4
+    }
+    if ftype == 40960 {
+        return 10
+    }
+    return 8
+}
+
+pub fn ninep_push_qid(b: Bytes, mode: i64, ino: i64) -> i64 {
+    let _ = bytes_push_u8(b, ninep_mode_qtype(mode))
+    let _ = bytes_push_u32_le(b, 0)
+    let _ = bytes_push_u64_le(b, ino)
+    return 0
+}
+
+pub fn ninep_wrap(mtype: i64, tag: i64, body: Bytes) -> Bytes {
+    let total = 7 + bytes_len(body)
+    let out = bytes_new()
+    let _ = bytes_push_u32_le(out, total)
+    let _ = bytes_push_u8(out, mtype)
+    let _ = bytes_push_u16_le(out, tag)
+    if bytes_len(body) > 0 {
+        let _ = bytes_push_bytes(out, body)
+    }
+    return out
+}
+
+pub fn ninep_err(tag: i64, ecode: i64) -> Bytes {
+    let body = bytes_new()
+    var ec = ecode
+    if ec <= 0 {
+        ec = 5
+    }
+    let _ = bytes_push_u32_le(body, ec)
+    return ninep_wrap(ninep_rerror(), tag, body)
+}
+
+pub fn ninep_msg_type(msg: Bytes) -> i64 {
+    if bytes_len(msg) < 7 {
+        return -1
+    }
+    return bytes_get_u8(msg, 4)
+}
+
+pub fn ninep_msg_tag(msg: Bytes) -> i64 {
+    if bytes_len(msg) < 7 {
+        return 0
+    }
+    return bytes_read_u16_le(msg, 5)
+}
+
+pub fn ninep_msg_errno(msg: Bytes) -> i64 {
+    if bytes_len(msg) < 11 {
+        return 5
+    }
+    return bytes_read_u32_le(msg, 7)
+}
+
+pub struct NinePServer {
+    pub root: Str,
+    pub read_only: i64,
+    pub allowed_csv: Str,
+    pub tekbox_bin: Str,
+    pub paths: StrVec,
+    pub fid_path: Map<i64, i64>,
+    pub fid_fd: Map<i64, i64>,
+}
+
+pub fn ninep_server_new(root: Str, read_only: i64, allowed_csv: Str) -> NinePServer {
+    let paths = svec_new()
+    let _ = svec_push(paths, "")
+    return NinePServer { root: root, read_only: read_only, allowed_csv: allowed_csv, tekbox_bin: "", paths: paths, fid_path: map_new(), fid_fd: map_new() }
+}
+
+pub fn ninep_server_with_tekbox(root: Str, read_only: i64, allowed_csv: Str, tekbox_bin: Str) -> NinePServer {
+    let paths = svec_new()
+    let _ = svec_push(paths, "")
+    return NinePServer { root: root, read_only: read_only, allowed_csv: allowed_csv, tekbox_bin: tekbox_bin, paths: paths, fid_path: map_new(), fid_fd: map_new() }
+}
+
+fn ninep_tekbox_entry() -> Str {
+    return "00000000000000000000000000000000-tekbox"
+}
+
+fn ninep_tekbox_kind(srv: NinePServer, rel: Str) -> i64 {
+    if srv.tekbox_bin.len() == 0 {
+        return 0
+    }
+    let e = ninep_tekbox_entry()
+    if rel.eq(e) == 1 {
+        return 1
+    }
+    if rel.eq(f"{e}/bin") == 1 {
+        return 2
+    }
+    if rel.eq(f"{e}/bin/tekbox") == 1 {
+        return 3
+    }
+    if rel.eq(f"{e}/bin/sh") == 1 {
+        return 4
+    }
+    return 0
+}
+
+fn ninep_tekbox_mode(vk: i64) -> i64 {
+    if vk == 1 || vk == 2 {
+        return 16749
+    }
+    if vk == 3 {
+        return 33261
+    }
+    if vk == 4 {
+        return 41471
+    }
+    return -1
+}
+
+fn ninep_tekbox_ino(vk: i64) -> i64 {
+    return 900000 + vk
+}
+
+fn ninep_csv_allows(csv: Str, first_seg: Str) -> i64 {
+    if csv.len() == 0 {
+        return 1
+    }
+    if csv.eq("__NONE__") == 1 {
+        return 0
+    }
+    let n = str_split_count(csv, ",")
+    var i = 0
+    while i < n {
+        let item = str_split_get(csv, ",", i).trim()
+        if item.eq(first_seg) == 1 {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn ninep_join_rel(base: Str, seg: Str) -> Str {
+    if base.len() == 0 {
+        return seg
+    }
+    if seg.len() == 0 {
+        return base
+    }
+    return f"{base}/{seg}"
+}
+
+fn ninep_resolve_checked(srv: NinePServer, rel: Str) -> Str
+    needs { SysRaw }
+{
+    if rel.len() == 0 {
+        return srv.root
+    }
+    if srv.allowed_csv.len() > 0 {
+        let first = str_split_get(rel, "/", 0)
+        if ninep_csv_allows(srv.allowed_csv, first) == 0 {
+            return ""
+        }
+    }
+    trusted {
+        return sys_resolve_beneath_path(srv.root, rel)
+    }
+}
+
+fn ninep_resolve_lstat_checked(srv: NinePServer, rel: Str) -> Str
+    needs { SysRaw }
+{
+    if rel.len() == 0 {
+        return srv.root
+    }
+    if srv.allowed_csv.len() > 0 {
+        let first = str_split_get(rel, "/", 0)
+        if ninep_csv_allows(srv.allowed_csv, first) == 0 {
+            return ""
+        }
+    }
+    let parts = str_split_count(rel, "/")
+    if parts <= 0 {
+        return ""
+    }
+    let leaf = str_split_get(rel, "/", parts - 1)
+    if leaf.len() == 0 || leaf.eq(".") == 1 || leaf.eq("..") == 1 {
+        return ""
+    }
+    var parent = ""
+    var i = 0
+    while i < parts - 1 {
+        let seg = str_split_get(rel, "/", i)
+        if seg.eq("..") == 1 {
+            return ""
+        }
+        if seg.len() > 0 && seg.eq(".") == 0 {
+            parent = ninep_join_rel(parent, seg)
+        }
+        i = i + 1
+    }
+    let parent_abs = ninep_resolve_checked(srv, parent)
+    if parent_abs.len() == 0 {
+        return ""
+    }
+    return f"{parent_abs}/{leaf}"
+}
+
+fn ninep_fid_get_rel(srv: NinePServer, fid: i64) -> Str {
+    let idx = map_get(srv.fid_path, fid, -1)
+    if idx < 0 {
+        return ""
+    }
+    return svec_get(srv.paths, idx)
+}
+
+fn ninep_fid_set_rel(srv: NinePServer, fid: i64, rel: Str) -> i64 {
+    let idx = svec_len(srv.paths)
+    let _ = svec_push(srv.paths, rel)
+    let _ = map_set(srv.fid_path, fid, idx)
+    return 0
+}
+
+fn ninep_close_fid_fd(srv: NinePServer, fid: i64) -> i64
+    needs { SysRaw }
+{
+    let open_fd = map_get(srv.fid_fd, fid, -1)
+    if open_fd >= 0 {
+        trusted {
+            let _ = fd_close(open_fd)
+        }
+        let _ = map_del(srv.fid_fd, fid)
+    }
+    return 0
+}
+
+fn ninep_safe_errno(fallback: i64) -> i64 {
+    let e = sys_last_errno()
+    if e > 0 {
+        return e
+    }
+    return fallback
+}
+
+pub fn ninep_handle_frame(srv: NinePServer, req: Bytes) -> Bytes
+    needs { SysRaw }
+{
+    let n = bytes_len(req)
+    if n < 7 {
+        return ninep_err(0, 22)
+    }
+    let mtype = bytes_get_u8(req, 4)
+    let tag = bytes_read_u16_le(req, 5)
+    if mtype == ninep_tversion() {
+        var msize = 65536
+        if n >= 11 {
+            msize = bytes_read_u32_le(req, 7)
+            if msize > 1048576 {
+                msize = 1048576
+            }
+            if msize < 4096 {
+                msize = 4096
+            }
+        }
+        let body = bytes_new()
+        let _ = bytes_push_u32_le(body, msize)
+        let _ = ninep_push_str(body, "9P2000.L")
+        return ninep_wrap(ninep_rversion(), tag, body)
+    }
+    if mtype == ninep_tattach() {
+        if n < 11 {
+            return ninep_err(tag, 22)
+        }
+        let fid = bytes_read_u32_le(req, 7)
+        let _ = ninep_close_fid_fd(srv, fid)
+        let _ = map_set(srv.fid_path, fid, 0)
+        var mode = 16749
+        var ino = 1
+        if srv.root.len() > 0 && fs_lstat_mode(srv.root) >= 0 {
+            mode = fs_lstat_mode(srv.root)
+            ino = fs_lstat_ino(srv.root)
+        }
+        let body = bytes_new()
+        let _ = ninep_push_qid(body, mode, ino)
+        return ninep_wrap(ninep_rattach(), tag, body)
+    }
+    if mtype == ninep_twalk() {
+        if n < 17 {
+            return ninep_err(tag, 22)
+        }
+        let fid = bytes_read_u32_le(req, 7)
+        let newfid = bytes_read_u32_le(req, 11)
+        let nw = bytes_read_u16_le(req, 15)
+        if map_has(srv.fid_path, fid) == 0 {
+            return ninep_err(tag, 2)
+        }
+        var cur = ninep_fid_get_rel(srv, fid)
+        var off = 17
+        let qbuf = bytes_new()
+        var walked = 0
+        var failed = 0
+        while walked < nw {
+            let seg = ninep_read_str(req, off)
+            off = ninep_next_str_off(req, off)
+            let next = ninep_join_rel(cur, seg)
+            let vk = ninep_tekbox_kind(srv, next)
+            if vk > 0 {
+                let _ = ninep_push_qid(qbuf, ninep_tekbox_mode(vk), ninep_tekbox_ino(vk))
+                cur = next
+                walked = walked + 1
+            } else {
+                let abs = ninep_resolve_lstat_checked(srv, next)
+                if abs.len() == 0 {
+                    failed = 1
+                    break
+                }
+                let st_mode = fs_lstat_mode(abs)
+                if st_mode < 0 {
+                    failed = 1
+                    break
+                }
+                let st_ino = fs_lstat_ino(abs)
+                let _ = ninep_push_qid(qbuf, st_mode, st_ino)
+                cur = next
+                walked = walked + 1
+            }
+        }
+        if nw > 0 && walked == 0 && failed == 1 {
+            return ninep_err(tag, 2)
+        }
+        if failed == 0 {
+            if newfid != fid {
+                let _ = ninep_close_fid_fd(srv, newfid)
+            }
+            let _ = ninep_fid_set_rel(srv, newfid, cur)
+        }
+        let body = bytes_new()
+        let _ = bytes_push_u16_le(body, walked)
+        if bytes_len(qbuf) > 0 {
+            let _ = bytes_push_bytes(body, qbuf)
+        }
+        return ninep_wrap(ninep_rwalk(), tag, body)
+    }
+    if mtype == ninep_tlopen() {
+        if n < 15 {
+            return ninep_err(tag, 22)
+        }
+        let fid = bytes_read_u32_le(req, 7)
+        let flags = bytes_read_u32_le(req, 11)
+        if map_has(srv.fid_path, fid) == 0 {
+            return ninep_err(tag, 2)
+        }
+        let rel = ninep_fid_get_rel(srv, fid)
+        let vk = ninep_tekbox_kind(srv, rel)
+        if vk > 0 {
+            let acc = flags & 3
+            if acc != 0 || flags & 512 != 0 {
+                return ninep_err(tag, 30)
+            }
+            let _ = ninep_close_fid_fd(srv, fid)
+            if vk == 3 || vk == 4 {
+                var ofd = -1
+                trusted {
+                    ofd = fd_open(srv.tekbox_bin, 524288, 0)
+                }
+                if ofd < 0 {
+                    return ninep_err(tag, ninep_safe_errno(13))
+                }
+                let _ = map_set(srv.fid_fd, fid, ofd)
+            }
+            let body = bytes_new()
+            let _ = ninep_push_qid(body, ninep_tekbox_mode(vk), ninep_tekbox_ino(vk))
+            let _ = bytes_push_u32_le(body, 65536)
+            return ninep_wrap(ninep_rlopen(), tag, body)
+        }
+        if rel.len() == 0 && (srv.root.len() == 0 || fs_lstat_mode(srv.root) < 0) {
+            let body = bytes_new()
+            let _ = ninep_push_qid(body, 16749, 1)
+            let _ = bytes_push_u32_le(body, 65536)
+            return ninep_wrap(ninep_rlopen(), tag, body)
+        }
+        let abs = ninep_resolve_checked(srv, rel)
+        if abs.len() == 0 {
+            return ninep_err(tag, 2)
+        }
+        let mode = fs_lstat_mode(abs)
+        if mode < 0 {
+            return ninep_err(tag, ninep_safe_errno(2))
+        }
+        let acc = flags & 3
+        if srv.read_only == 1 && (acc != 0 || flags & 512 != 0) {
+            return ninep_err(tag, 30)
+        }
+        let _ = ninep_close_fid_fd(srv, fid)
+        if mode & 61440 != 16384 {
+            let open_flags = flags & 515 | 524288
+            var ofd = -1
+            trusted {
+                ofd = fd_open(abs, open_flags, 0)
+            }
+            if ofd < 0 {
+                return ninep_err(tag, ninep_safe_errno(13))
+            }
+            let _ = map_set(srv.fid_fd, fid, ofd)
+        }
+        let body = bytes_new()
+        let _ = ninep_push_qid(body, mode, fs_lstat_ino(abs))
+        let _ = bytes_push_u32_le(body, 65536)
+        return ninep_wrap(ninep_rlopen(), tag, body)
+    }
+    if mtype == ninep_tlcreate() {
+        if srv.read_only == 1 {
+            return ninep_err(tag, 30)
+        }
+        if n < 21 {
+            return ninep_err(tag, 22)
+        }
+        let fid = bytes_read_u32_le(req, 7)
+        let name = ninep_read_str(req, 11)
+        let off = ninep_next_str_off(req, 11)
+        if off + 12 > n || map_has(srv.fid_path, fid) == 0 {
+            return ninep_err(tag, 22)
+        }
+        let flags = bytes_read_u32_le(req, off)
+        let mode = bytes_read_u32_le(req, off + 4)
+        let dir_rel = ninep_fid_get_rel(srv, fid)
+        let file_rel = ninep_join_rel(dir_rel, name)
+        let abs = ninep_resolve_checked(srv, file_rel)
+        if abs.len() == 0 {
+            return ninep_err(tag, 13)
+        }
+        let _ = ninep_close_fid_fd(srv, fid)
+        let open_flags = flags & 3 | 64 | 512 | 524288
+        var ofd = -1
+        trusted {
+            ofd = fd_open(abs, open_flags, mode & 511)
+        }
+        if ofd < 0 {
+            return ninep_err(tag, ninep_safe_errno(13))
+        }
+        let _ = ninep_fid_set_rel(srv, fid, file_rel)
+        let _ = map_set(srv.fid_fd, fid, ofd)
+        let st_mode = fs_lstat_mode(abs)
+        let body = bytes_new()
+        let _ = ninep_push_qid(body, st_mode, fs_lstat_ino(abs))
+        let _ = bytes_push_u32_le(body, 65536)
+        return ninep_wrap(ninep_rlcreate(), tag, body)
+    }
+    if mtype == ninep_tread() {
+        if n < 23 {
+            return ninep_err(tag, 22)
+        }
+        let fid = bytes_read_u32_le(req, 7)
+        let offset = bytes_read_u64_le(req, 11)
+        var count = bytes_read_u32_le(req, 19)
+        if count > 1048576 {
+            count = 1048576
+        }
+        if map_has(srv.fid_path, fid) == 0 {
+            return ninep_err(tag, 2)
+        }
+        var ofd = map_get(srv.fid_fd, fid, -1)
+        var temp_fd = 0
+        if ofd < 0 {
+            let abs = ninep_resolve_checked(srv, ninep_fid_get_rel(srv, fid))
+            if abs.len() == 0 {
+                return ninep_err(tag, 2)
+            }
+            trusted {
+                ofd = fd_open(abs, 524288, 0)
+            }
+            if ofd < 0 {
+                return ninep_err(tag, ninep_safe_errno(13))
+            }
+            temp_fd = 1
+        }
+        var data = bytes_new()
+        trusted {
+            data = fd_pread(ofd, offset, count)
+        }
+        let err_now = sys_last_errno()
+        if temp_fd == 1 {
+            trusted {
+                let _ = fd_close(ofd)
+            }
+        }
+        if bytes_len(data) == 0 && err_now != 0 {
+            return ninep_err(tag, err_now)
+        }
+        let body = bytes_new()
+        let _ = bytes_push_u32_le(body, bytes_len(data))
+        if bytes_len(data) > 0 {
+            let _ = bytes_push_bytes(body, data)
+        }
+        return ninep_wrap(ninep_rread(), tag, body)
+    }
+    if mtype == ninep_twrite() {
+        if srv.read_only == 1 {
+            return ninep_err(tag, 30)
+        }
+        if n < 23 {
+            return ninep_err(tag, 22)
+        }
+        let fid = bytes_read_u32_le(req, 7)
+        let offset = bytes_read_u64_le(req, 11)
+        let count = bytes_read_u32_le(req, 19)
+        if 23 + count > n || map_has(srv.fid_path, fid) == 0 {
+            return ninep_err(tag, 22)
+        }
+        var ofd = map_get(srv.fid_fd, fid, -1)
+        var temp_fd = 0
+        if ofd < 0 {
+            let abs = ninep_resolve_checked(srv, ninep_fid_get_rel(srv, fid))
+            if abs.len() == 0 {
+                return ninep_err(tag, 2)
+            }
+            trusted {
+                ofd = fd_open(abs, 2 | 524288, 0)
+            }
+            if ofd < 0 {
+                return ninep_err(tag, ninep_safe_errno(13))
+            }
+            temp_fd = 1
+        }
+        let chunk = bytes_slice(req, 23, 23 + count)
+        var written = -1
+        trusted {
+            written = fd_pwrite(ofd, offset, chunk)
+        }
+        let err_now = sys_last_errno()
+        if temp_fd == 1 {
+            trusted {
+                let _ = fd_close(ofd)
+            }
+        }
+        if written < 0 {
+            return ninep_err(tag, err_now)
+        }
+        let body = bytes_new()
+        let _ = bytes_push_u32_le(body, written)
+        return ninep_wrap(ninep_rwrite(), tag, body)
+    }
+    if mtype == ninep_tgetattr() {
+        if n < 19 {
+            return ninep_err(tag, 22)
+        }
+        let fid = bytes_read_u32_le(req, 7)
+        if map_has(srv.fid_path, fid) == 0 {
+            return ninep_err(tag, 2)
+        }
+        let rel = ninep_fid_get_rel(srv, fid)
+        let vk = ninep_tekbox_kind(srv, rel)
+        if vk > 0 || rel.len() == 0 && (srv.root.len() == 0 || fs_lstat_mode(srv.root) < 0) {
+            var mode = 16749
+            var ino = 1
+            var sz = 0
+            if vk > 0 {
+                mode = ninep_tekbox_mode(vk)
+                ino = ninep_tekbox_ino(vk)
+                if vk == 3 {
+                    sz = fs_lstat_size(srv.tekbox_bin)
+                } else if vk == 4 {
+                    sz = 6
+                }
+            }
+            let body = bytes_new()
+            let _ = bytes_push_u64_le(body, 2047)
+            let _ = ninep_push_qid(body, mode, ino)
+            let _ = bytes_push_u32_le(body, mode)
+            let _ = bytes_push_u32_le(body, 0)
+            let _ = bytes_push_u32_le(body, 0)
+            let _ = bytes_push_u64_le(body, 1)
+            let _ = bytes_push_u64_le(body, 0)
+            let _ = bytes_push_u64_le(body, sz)
+            let _ = bytes_push_u64_le(body, 4096)
+            let _ = bytes_push_u64_le(body, (sz + 511) / 512)
+            var z = 0
+            while z < 10 {
+                let _ = bytes_push_u64_le(body, 0)
+                z = z + 1
+            }
+            return ninep_wrap(ninep_rgetattr(), tag, body)
+        }
+        let abs = ninep_resolve_lstat_checked(srv, rel)
+        if abs.len() == 0 {
+            return ninep_err(tag, 2)
+        }
+        let mode = fs_lstat_mode(abs)
+        if mode < 0 {
+            return ninep_err(tag, ninep_safe_errno(2))
+        }
+        let ino = fs_lstat_ino(abs)
+        let uid = fs_lstat_uid(abs)
+        let gid = fs_lstat_gid(abs)
+        let nlink = fs_lstat_nlink(abs)
+        let sz = fs_lstat_size(abs)
+        let atime = fs_lstat_atime(abs)
+        let mtime = fs_lstat_mtime(abs)
+        let ctime = fs_lstat_ctime(abs)
+        let body = bytes_new()
+        let _ = bytes_push_u64_le(body, 2047)
+        let _ = ninep_push_qid(body, mode, ino)
+        let _ = bytes_push_u32_le(body, mode)
+        let _ = bytes_push_u32_le(body, uid)
+        let _ = bytes_push_u32_le(body, gid)
+        let _ = bytes_push_u64_le(body, nlink)
+        let _ = bytes_push_u64_le(body, 0)
+        let _ = bytes_push_u64_le(body, sz)
+        let _ = bytes_push_u64_le(body, 4096)
+        let _ = bytes_push_u64_le(body, (sz + 511) / 512)
+        let _ = bytes_push_u64_le(body, atime)
+        let _ = bytes_push_u64_le(body, 0)
+        let _ = bytes_push_u64_le(body, mtime)
+        let _ = bytes_push_u64_le(body, 0)
+        let _ = bytes_push_u64_le(body, ctime)
+        let _ = bytes_push_u64_le(body, 0)
+        let _ = bytes_push_u64_le(body, 0)
+        let _ = bytes_push_u64_le(body, 0)
+        let _ = bytes_push_u64_le(body, 0)
+        let _ = bytes_push_u64_le(body, 0)
+        return ninep_wrap(ninep_rgetattr(), tag, body)
+    }
+    if mtype == ninep_tsetattr() {
+        if srv.read_only == 1 {
+            return ninep_err(tag, 30)
+        }
+        if n < 67 {
+            return ninep_err(tag, 22)
+        }
+        let fid = bytes_read_u32_le(req, 7)
+        let valid = bytes_read_u32_le(req, 11)
+        let mode = bytes_read_u32_le(req, 15)
+        let sz = bytes_read_u64_le(req, 27)
+        let atime_s = bytes_read_u64_le(req, 35)
+        let mtime_s = bytes_read_u64_le(req, 51)
+        if map_has(srv.fid_path, fid) == 0 {
+            return ninep_err(tag, 2)
+        }
+        let abs = ninep_resolve_checked(srv, ninep_fid_get_rel(srv, fid))
+        if abs.len() == 0 {
+            return ninep_err(tag, 2)
+        }
+        if valid & 1 != 0 {
+            let rc = fs_chmod(abs, mode & 4095)
+            if rc < 0 {
+                return ninep_err(tag, ninep_safe_errno(1))
+            }
+        }
+        if valid & 8 != 0 {
+            let rc = fs_truncate(abs, sz)
+            if rc < 0 {
+                return ninep_err(tag, ninep_safe_errno(5))
+            }
+        }
+        if valid & 128 != 0 || valid & 32 != 0 {
+            var a_use = atime_s
+            var m_use = mtime_s
+            if valid & 128 == 0 {
+                a_use = fs_lstat_atime(abs)
+            }
+            if valid & 256 == 0 && valid & 64 == 0 {
+                m_use = fs_lstat_mtime(abs)
+            }
+            let _ = fs_utimes(abs, a_use, m_use)
+        }
+        return ninep_wrap(ninep_rsetattr(), tag, bytes_new())
+    }
+    if mtype == ninep_treaddir() {
+        if n < 23 {
+            return ninep_err(tag, 22)
+        }
+        let fid = bytes_read_u32_le(req, 7)
+        let offset = bytes_read_u64_le(req, 11)
+        let max_count = bytes_read_u32_le(req, 19)
+        if map_has(srv.fid_path, fid) == 0 {
+            return ninep_err(tag, 2)
+        }
+        let rel = ninep_fid_get_rel(srv, fid)
+        let vk = ninep_tekbox_kind(srv, rel)
+        if vk == 1 || vk == 2 {
+            let data = bytes_new()
+            if vk == 1 && offset == 0 {
+                let nb = bytes_from_str("bin")
+                let _ = ninep_push_qid(data, 16749, ninep_tekbox_ino(2))
+                let _ = bytes_push_u64_le(data, 1)
+                let _ = bytes_push_u8(data, 4)
+                let _ = bytes_push_u16_le(data, bytes_len(nb))
+                let _ = bytes_push_bytes(data, nb)
+            } else if vk == 2 {
+                if offset <= 0 {
+                    let nb1 = bytes_from_str("tekbox")
+                    let _ = ninep_push_qid(data, 33261, ninep_tekbox_ino(3))
+                    let _ = bytes_push_u64_le(data, 1)
+                    let _ = bytes_push_u8(data, 8)
+                    let _ = bytes_push_u16_le(data, bytes_len(nb1))
+                    let _ = bytes_push_bytes(data, nb1)
+                }
+                if offset <= 1 {
+                    let nb2 = bytes_from_str("sh")
+                    let _ = ninep_push_qid(data, 41471, ninep_tekbox_ino(4))
+                    let _ = bytes_push_u64_le(data, 2)
+                    let _ = bytes_push_u8(data, 10)
+                    let _ = bytes_push_u16_le(data, bytes_len(nb2))
+                    let _ = bytes_push_bytes(data, nb2)
+                }
+            }
+            let body = bytes_new()
+            let _ = bytes_push_u32_le(body, bytes_len(data))
+            if bytes_len(data) > 0 {
+                let _ = bytes_push_bytes(body, data)
+            }
+            return ninep_wrap(ninep_rreaddir(), tag, body)
+        }
+        let data = bytes_new()
+        var total = 0
+        if srv.root.len() > 0 && fs_lstat_mode(srv.root) >= 0 && (rel.len() > 0 || srv.allowed_csv.eq("__NONE__") == 0) {
+            let abs = ninep_resolve_checked(srv, rel)
+            if abs.len() == 0 {
+                return ninep_err(tag, 2)
+            }
+            let names = fs_readdir(abs)
+            total = svec_len(names)
+            var i = offset
+            while i < total {
+                let name = svec_get(names, i)
+                var skip = 0
+                if srv.allowed_csv.len() > 0 && rel.len() == 0 {
+                    if ninep_csv_allows(srv.allowed_csv, name) == 0 {
+                        skip = 1
+                    }
+                }
+                if skip == 0 {
+                    let nb = bytes_from_str(name)
+                    let entry_len = 24 + bytes_len(nb)
+                    if bytes_len(data) + entry_len > max_count && bytes_len(data) > 0 {
+                        break
+                    }
+                    let child_abs = f"{abs}/{name}"
+                    let cmode = fs_lstat_mode(child_abs)
+                    let cino = fs_lstat_ino(child_abs)
+                    let _ = ninep_push_qid(data, cmode, cino)
+                    let _ = bytes_push_u64_le(data, i + 1)
+                    let _ = bytes_push_u8(data, ninep_mode_dtype(cmode))
+                    let _ = bytes_push_u16_le(data, bytes_len(nb))
+                    let _ = bytes_push_bytes(data, nb)
+                }
+                i = i + 1
+            }
+        }
+        if rel.len() == 0 && srv.tekbox_bin.len() > 0 && offset <= total {
+            let tb_name = ninep_tekbox_entry()
+            let tb_b = bytes_from_str(tb_name)
+            if bytes_len(data) + 24 + bytes_len(tb_b) <= max_count || bytes_len(data) == 0 {
+                let _ = ninep_push_qid(data, 16749, ninep_tekbox_ino(1))
+                let _ = bytes_push_u64_le(data, total + 1)
+                let _ = bytes_push_u8(data, 4)
+                let _ = bytes_push_u16_le(data, bytes_len(tb_b))
+                let _ = bytes_push_bytes(data, tb_b)
+            }
+        }
+        let body = bytes_new()
+        let _ = bytes_push_u32_le(body, bytes_len(data))
+        if bytes_len(data) > 0 {
+            let _ = bytes_push_bytes(body, data)
+        }
+        return ninep_wrap(ninep_rreaddir(), tag, body)
+    }
+    if mtype == ninep_tmkdir() {
+        if srv.read_only == 1 {
+            return ninep_err(tag, 30)
+        }
+        if n < 17 {
+            return ninep_err(tag, 22)
+        }
+        let dfid = bytes_read_u32_le(req, 7)
+        let name = ninep_read_str(req, 11)
+        let off = ninep_next_str_off(req, 11)
+        if off + 8 > n || map_has(srv.fid_path, dfid) == 0 {
+            return ninep_err(tag, 22)
+        }
+        let mode = bytes_read_u32_le(req, off)
+        let dir_rel = ninep_join_rel(ninep_fid_get_rel(srv, dfid), name)
+        let abs = ninep_resolve_checked(srv, dir_rel)
+        if abs.len() == 0 {
+            return ninep_err(tag, 13)
+        }
+        let rc = fs_mkdir_mode(abs, mode & 511)
+        if rc < 0 {
+            return ninep_err(tag, ninep_safe_errno(17))
+        }
+        let body = bytes_new()
+        let _ = ninep_push_qid(body, fs_lstat_mode(abs), fs_lstat_ino(abs))
+        return ninep_wrap(ninep_rmkdir(), tag, body)
+    }
+    if mtype == ninep_tunlinkat() {
+        if srv.read_only == 1 {
+            return ninep_err(tag, 30)
+        }
+        if n < 17 {
+            return ninep_err(tag, 22)
+        }
+        let dfid = bytes_read_u32_le(req, 7)
+        let name = ninep_read_str(req, 11)
+        let off = ninep_next_str_off(req, 11)
+        if off + 4 > n || map_has(srv.fid_path, dfid) == 0 {
+            return ninep_err(tag, 22)
+        }
+        let flags = bytes_read_u32_le(req, off)
+        let rel = ninep_join_rel(ninep_fid_get_rel(srv, dfid), name)
+        let abs = ninep_resolve_lstat_checked(srv, rel)
+        if abs.len() == 0 {
+            return ninep_err(tag, 13)
+        }
+        var rc = 0
+        if flags & 512 != 0 {
+            rc = fs_rmdir(abs)
+        } else {
+            let ok = fs_remove(abs)
+            if ok == 0 {
+                rc = -1
+            }
+        }
+        if rc < 0 {
+            return ninep_err(tag, ninep_safe_errno(2))
+        }
+        return ninep_wrap(ninep_runlinkat(), tag, bytes_new())
+    }
+    if mtype == ninep_trenameat() {
+        if srv.read_only == 1 {
+            return ninep_err(tag, 30)
+        }
+        if n < 19 {
+            return ninep_err(tag, 22)
+        }
+        let old_dfid = bytes_read_u32_le(req, 7)
+        let old_name = ninep_read_str(req, 11)
+        let off1 = ninep_next_str_off(req, 11)
+        if off1 + 6 > n {
+            return ninep_err(tag, 22)
+        }
+        let new_dfid = bytes_read_u32_le(req, off1)
+        let new_name = ninep_read_str(req, off1 + 4)
+        if map_has(srv.fid_path, old_dfid) == 0 || map_has(srv.fid_path, new_dfid) == 0 {
+            return ninep_err(tag, 2)
+        }
+        let old_abs = ninep_resolve_lstat_checked(srv, ninep_join_rel(ninep_fid_get_rel(srv, old_dfid), old_name))
+        let new_abs = ninep_resolve_lstat_checked(srv, ninep_join_rel(ninep_fid_get_rel(srv, new_dfid), new_name))
+        if old_abs.len() == 0 || new_abs.len() == 0 {
+            return ninep_err(tag, 13)
+        }
+        let ok = fs_rename(old_abs, new_abs)
+        if ok == 0 {
+            return ninep_err(tag, ninep_safe_errno(5))
+        }
+        return ninep_wrap(ninep_rrenameat(), tag, bytes_new())
+    }
+    if mtype == ninep_tsymlink() {
+        if srv.read_only == 1 {
+            return ninep_err(tag, 30)
+        }
+        if n < 19 {
+            return ninep_err(tag, 22)
+        }
+        let dfid = bytes_read_u32_le(req, 7)
+        let name = ninep_read_str(req, 11)
+        let off1 = ninep_next_str_off(req, 11)
+        let symtgt = ninep_read_str(req, off1)
+        if map_has(srv.fid_path, dfid) == 0 {
+            return ninep_err(tag, 2)
+        }
+        let abs = ninep_resolve_lstat_checked(srv, ninep_join_rel(ninep_fid_get_rel(srv, dfid), name))
+        if abs.len() == 0 {
+            return ninep_err(tag, 13)
+        }
+        let ok = fs_symlink(symtgt, abs)
+        if ok == 0 {
+            return ninep_err(tag, ninep_safe_errno(17))
+        }
+        let body = bytes_new()
+        let _ = ninep_push_qid(body, fs_lstat_mode(abs), fs_lstat_ino(abs))
+        return ninep_wrap(ninep_rsymlink(), tag, body)
+    }
+    if mtype == ninep_treadlink() {
+        if n < 11 {
+            return ninep_err(tag, 22)
+        }
+        let fid = bytes_read_u32_le(req, 7)
+        if map_has(srv.fid_path, fid) == 0 {
+            return ninep_err(tag, 2)
+        }
+        let rel = ninep_fid_get_rel(srv, fid)
+        if ninep_tekbox_kind(srv, rel) == 4 {
+            let body = bytes_new()
+            let _ = ninep_push_str(body, "tekbox")
+            return ninep_wrap(ninep_rreadlink(), tag, body)
+        }
+        let abs = ninep_resolve_lstat_checked(srv, rel)
+        if abs.len() == 0 {
+            return ninep_err(tag, 2)
+        }
+        let tgt = fs_readlink(abs)
+        if tgt.len() == 0 {
+            return ninep_err(tag, 22)
+        }
+        let body = bytes_new()
+        let _ = ninep_push_str(body, tgt)
+        return ninep_wrap(ninep_rreadlink(), tag, body)
+    }
+    if mtype == ninep_tlink() {
+        if srv.read_only == 1 {
+            return ninep_err(tag, 30)
+        }
+        if n < 17 {
+            return ninep_err(tag, 22)
+        }
+        let dfid = bytes_read_u32_le(req, 7)
+        let fid = bytes_read_u32_le(req, 11)
+        let name = ninep_read_str(req, 15)
+        if map_has(srv.fid_path, dfid) == 0 || map_has(srv.fid_path, fid) == 0 {
+            return ninep_err(tag, 2)
+        }
+        let old_abs = ninep_resolve_lstat_checked(srv, ninep_fid_get_rel(srv, fid))
+        let new_abs = ninep_resolve_lstat_checked(srv, ninep_join_rel(ninep_fid_get_rel(srv, dfid), name))
+        if old_abs.len() == 0 || new_abs.len() == 0 {
+            return ninep_err(tag, 13)
+        }
+        let rc = fs_link(old_abs, new_abs)
+        if rc < 0 {
+            return ninep_err(tag, ninep_safe_errno(17))
+        }
+        return ninep_wrap(ninep_rlink(), tag, bytes_new())
+    }
+    if mtype == ninep_tfsync() {
+        if n < 11 {
+            return ninep_err(tag, 22)
+        }
+        let fid = bytes_read_u32_le(req, 7)
+        let ofd = map_get(srv.fid_fd, fid, -1)
+        if ofd >= 0 {
+            let _ = fs_fsync(ofd)
+        }
+        return ninep_wrap(ninep_rfsync(), tag, bytes_new())
+    }
+    if mtype == ninep_tstatfs() {
+        let body = bytes_new()
+        let _ = bytes_push_u32_le(body, 16914836)
+        let _ = bytes_push_u32_le(body, 4096)
+        let _ = bytes_push_u64_le(body, 1048576)
+        let _ = bytes_push_u64_le(body, 524288)
+        let _ = bytes_push_u64_le(body, 524288)
+        let _ = bytes_push_u64_le(body, 65536)
+        let _ = bytes_push_u64_le(body, 32768)
+        let _ = bytes_push_u64_le(body, 0)
+        let _ = bytes_push_u32_le(body, 255)
+        return ninep_wrap(ninep_rstatfs(), tag, body)
+    }
+    if mtype == ninep_tclunk() {
+        if n < 11 {
+            return ninep_err(tag, 22)
+        }
+        let fid = bytes_read_u32_le(req, 7)
+        let _ = ninep_close_fid_fd(srv, fid)
+        let _ = map_del(srv.fid_path, fid)
+        return ninep_wrap(ninep_rclunk(), tag, bytes_new())
+    }
+    return ninep_err(tag, 95)
+}
+
+pub fn ninep_req_version(tag: i64, msize: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, msize)
+    let _ = ninep_push_str(b, "9P2000.L")
+    return ninep_wrap(ninep_tversion(), tag, b)
+}
+
+pub fn ninep_req_attach(tag: i64, fid: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, fid)
+    let _ = bytes_push_u32_le(b, 4294967295)
+    let _ = ninep_push_str(b, "back9")
+    let _ = ninep_push_str(b, "")
+    let _ = bytes_push_u32_le(b, 0)
+    return ninep_wrap(ninep_tattach(), tag, b)
+}
+
+pub fn ninep_req_walk_path(tag: i64, fid: i64, newfid: i64, rel: Str) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, fid)
+    let _ = bytes_push_u32_le(b, newfid)
+    if rel.len() == 0 {
+        let _ = bytes_push_u16_le(b, 0)
+        return ninep_wrap(ninep_twalk(), tag, b)
+    }
+    let raw_n = str_split_count(rel, "/")
+    let segs = svec_new()
+    var i = 0
+    while i < raw_n {
+        let seg = str_split_get(rel, "/", i)
+        if seg.len() > 0 {
+            let _ = svec_push(segs, seg)
+        }
+        i = i + 1
+    }
+    let nw = svec_len(segs)
+    let _ = bytes_push_u16_le(b, nw)
+    var j = 0
+    while j < nw {
+        let _ = ninep_push_str(b, svec_get(segs, j))
+        j = j + 1
+    }
+    return ninep_wrap(ninep_twalk(), tag, b)
+}
+
+pub fn ninep_req_lopen(tag: i64, fid: i64, flags: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, fid)
+    let _ = bytes_push_u32_le(b, flags)
+    return ninep_wrap(ninep_tlopen(), tag, b)
+}
+
+pub fn ninep_req_lcreate(tag: i64, fid: i64, name: Str, flags: i64, mode: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, fid)
+    let _ = ninep_push_str(b, name)
+    let _ = bytes_push_u32_le(b, flags)
+    let _ = bytes_push_u32_le(b, mode)
+    let _ = bytes_push_u32_le(b, 0)
+    return ninep_wrap(ninep_tlcreate(), tag, b)
+}
+
+pub fn ninep_req_read(tag: i64, fid: i64, offset: i64, count: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, fid)
+    let _ = bytes_push_u64_le(b, offset)
+    let _ = bytes_push_u32_le(b, count)
+    return ninep_wrap(ninep_tread(), tag, b)
+}
+
+pub fn ninep_req_write(tag: i64, fid: i64, offset: i64, data: Bytes) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, fid)
+    let _ = bytes_push_u64_le(b, offset)
+    let _ = bytes_push_u32_le(b, bytes_len(data))
+    if bytes_len(data) > 0 {
+        let _ = bytes_push_bytes(b, data)
+    }
+    return ninep_wrap(ninep_twrite(), tag, b)
+}
+
+pub fn ninep_req_getattr(tag: i64, fid: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, fid)
+    let _ = bytes_push_u64_le(b, 2047)
+    return ninep_wrap(ninep_tgetattr(), tag, b)
+}
+
+pub fn ninep_req_setattr(tag: i64, fid: i64, valid: i64, mode: i64, sz: i64, atime_s: i64, mtime_s: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, fid)
+    let _ = bytes_push_u32_le(b, valid)
+    let _ = bytes_push_u32_le(b, mode)
+    let _ = bytes_push_u32_le(b, 0)
+    let _ = bytes_push_u32_le(b, 0)
+    let _ = bytes_push_u64_le(b, sz)
+    let _ = bytes_push_u64_le(b, atime_s)
+    let _ = bytes_push_u64_le(b, 0)
+    let _ = bytes_push_u64_le(b, mtime_s)
+    let _ = bytes_push_u64_le(b, 0)
+    return ninep_wrap(ninep_tsetattr(), tag, b)
+}
+
+pub fn ninep_req_readdir(tag: i64, fid: i64, offset: i64, count: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, fid)
+    let _ = bytes_push_u64_le(b, offset)
+    let _ = bytes_push_u32_le(b, count)
+    return ninep_wrap(ninep_treaddir(), tag, b)
+}
+
+pub fn ninep_req_mkdir(tag: i64, dfid: i64, name: Str, mode: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, dfid)
+    let _ = ninep_push_str(b, name)
+    let _ = bytes_push_u32_le(b, mode)
+    let _ = bytes_push_u32_le(b, 0)
+    return ninep_wrap(ninep_tmkdir(), tag, b)
+}
+
+pub fn ninep_req_unlinkat(tag: i64, dfid: i64, name: Str, flags: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, dfid)
+    let _ = ninep_push_str(b, name)
+    let _ = bytes_push_u32_le(b, flags)
+    return ninep_wrap(ninep_tunlinkat(), tag, b)
+}
+
+pub fn ninep_req_renameat(tag: i64, old_dfid: i64, old_name: Str, new_dfid: i64, new_name: Str) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, old_dfid)
+    let _ = ninep_push_str(b, old_name)
+    let _ = bytes_push_u32_le(b, new_dfid)
+    let _ = ninep_push_str(b, new_name)
+    return ninep_wrap(ninep_trenameat(), tag, b)
+}
+
+pub fn ninep_req_symlink(tag: i64, dfid: i64, name: Str, target: Str) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, dfid)
+    let _ = ninep_push_str(b, name)
+    let _ = ninep_push_str(b, target)
+    let _ = bytes_push_u32_le(b, 0)
+    return ninep_wrap(ninep_tsymlink(), tag, b)
+}
+
+pub fn ninep_req_readlink(tag: i64, fid: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, fid)
+    return ninep_wrap(ninep_treadlink(), tag, b)
+}
+
+pub fn ninep_req_link(tag: i64, dfid: i64, fid: i64, name: Str) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, dfid)
+    let _ = bytes_push_u32_le(b, fid)
+    let _ = ninep_push_str(b, name)
+    return ninep_wrap(ninep_tlink(), tag, b)
+}
+
+pub fn ninep_req_fsync(tag: i64, fid: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, fid)
+    let _ = bytes_push_u32_le(b, 0)
+    return ninep_wrap(ninep_tfsync(), tag, b)
+}
+
+pub fn ninep_req_statfs(tag: i64, fid: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, fid)
+    return ninep_wrap(ninep_tstatfs(), tag, b)
+}
+
+pub fn ninep_req_clunk(tag: i64, fid: i64) -> Bytes {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, fid)
+    return ninep_wrap(ninep_tclunk(), tag, b)
+}
+
 test "back9_9p_confinement_and_mount_cmd" {
     let dir = test_tempdir()
     let fpath = test_path_join(dir, "hello.txt")
@@ -45,4 +1393,44 @@ test "back9_9p_confinement_and_mount_cmd" {
     let mount_cmd = back9_v9fs_mount_cmd("127.0.0.1", 5640, "/mnt/back9")
     assert_contains(mount_cmd, "trans=tcp")
     assert_contains(mount_cmd, "version=9p2000.L")
+}
+
+test "back9_9p_pure_tek_read_write_mkdir_readdir_and_confinement" {
+    let dir = test_tempdir()
+    let srv = ninep_server_new(dir, 0, "")
+    let rv = ninep_handle_frame(srv, ninep_req_version(1, 65536))
+    assert_eq(ninep_msg_type(rv), ninep_rversion())
+    let ra = ninep_handle_frame(srv, ninep_req_attach(2, 1))
+    assert_eq(ninep_msg_type(ra), ninep_rattach())
+    let rm = ninep_handle_frame(srv, ninep_req_mkdir(3, 1, "sub", 493))
+    assert_eq(ninep_msg_type(rm), ninep_rmkdir())
+    let rw_dir = ninep_handle_frame(srv, ninep_req_walk_path(4, 1, 2, "sub"))
+    assert_eq(ninep_msg_type(rw_dir), ninep_rwalk())
+    let rc = ninep_handle_frame(srv, ninep_req_lcreate(5, 2, "out.txt", 2, 420))
+    assert_eq(ninep_msg_type(rc), ninep_rlcreate())
+    let rwr = ninep_handle_frame(srv, ninep_req_write(6, 2, 0, bytes_from_str("hello-9p-write")))
+    assert_eq(ninep_msg_type(rwr), ninep_rwrite())
+    assert_eq(bytes_read_u32_le(rwr, 7), 14)
+    let rrd = ninep_handle_frame(srv, ninep_req_read(7, 2, 6, 8))
+    assert_eq(ninep_msg_type(rrd), ninep_rread())
+    let rlen = bytes_read_u32_le(rrd, 7)
+    assert_eq(rlen, 8)
+    assert_str_eq(bytes_to_str(bytes_slice(rrd, 11, 19)), "9p-write")
+    let rga = ninep_handle_frame(srv, ninep_req_getattr(8, 2))
+    assert_eq(ninep_msg_type(rga), ninep_rgetattr())
+    assert_eq(bytes_read_u64_le(rga, 56), 14)
+    let _ = ninep_handle_frame(srv, ninep_req_clunk(9, 2))
+    let rrd1 = ninep_handle_frame(srv, ninep_req_readdir(10, 1, 0, 4096))
+    assert_eq(ninep_msg_type(rrd1), ninep_rreaddir())
+    assert_gt(bytes_read_u32_le(rrd1, 7), 0)
+    let rrd2 = ninep_handle_frame(srv, ninep_req_readdir(11, 1, 1, 4096))
+    assert_eq(ninep_msg_type(rrd2), ninep_rreaddir())
+    assert_eq(bytes_read_u32_le(rrd2, 7), 0)
+    let resc = ninep_handle_frame(srv, ninep_req_walk_path(12, 1, 9, "../escape"))
+    assert_eq(ninep_msg_type(resc), ninep_rerror())
+    let ro_srv = ninep_server_new(dir, 1, "sub")
+    let _ = ninep_handle_frame(ro_srv, ninep_req_attach(13, 1))
+    let rro = ninep_handle_frame(ro_srv, ninep_req_mkdir(14, 1, "nope", 493))
+    assert_eq(ninep_msg_type(rro), ninep_rerror())
+    assert_eq(ninep_msg_errno(rro), 30)
 }
