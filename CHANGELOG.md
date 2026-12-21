@@ -4,6 +4,14 @@ All notable changes to `back9` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-21
+
+### Fixed
+
+- **Native Kubernetes `user.exec` OIDC/GKE/EKS auth, `context.namespace`, and EphemeralContainer `--hold` lifecycle** (`crates/back9-net/src/lib.tek`, `bins/back9_stub.tek`, `bins/*.tek`):
+  - Added native kubeconfig `users[].user.exec` (`command`, `args`, `env`) execution supporting `kubectl oidc-login`, `gke-gcloud-auth-plugin`, `aws eks get-token`, and `kubelogin` without needing `--kubectl`, plus colon-separated `$KUBECONFIG` and `context.namespace` defaults.
+  - Added `back9-stub --hold` for `FROM scratch` EphemeralContainer PID 1 liveness, switched readiness polling to inspect `status.ephemeralContainerStatuses` specifically, and surfaced full HTTP/TLS error messages on K8s API failures.
+
 ## [0.2.1] - 2026-12-21
 
 ### Added

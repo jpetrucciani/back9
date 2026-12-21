@@ -164,10 +164,10 @@ test "e2e_ssh_bootstrap_sha256_and_k8s_hook_net_primitives" {
     assert_contains(boot, "exec \"$p\" --mode fore --stdio")
     let direct = mux_ssh_bootstrap_cmd("0.2.0", "hook", "/usr/local/bin/back9-stub")
     assert_str_eq(direct, "exec \"/usr/local/bin/back9-stub\" --mode hook --stdio")
-    let patch = k8s_build_ephemeral_patch_named("back9-wedge-1", "app", "ghcr.io/jpetrucciani/back9-stub:v0.2.0", "wedge")
+    let patch = k8s_build_ephemeral_patch_named("back9-wedge-1", "app", "ghcr.io/jpetrucciani/back9-stub:v0.2.1", "wedge")
     assert_contains(patch, "\"name\":\"back9-wedge-1\"")
     assert_contains(patch, "\"targetContainerName\":\"app\"")
-    assert_contains(patch, "\"--mode\",\"wedge\",\"--stdio\"")
+    assert_contains(patch, "\"--hold\"")
     var eng = net_egress_new("10.200.0.1")
     assert_eq(eng.dns_virtual_ip, l3_str_to_ip("10.200.0.1"))
     let _ = net_egress_close_all(inout eng)
@@ -242,4 +242,26 @@ test "e2e_fairway_and_scramble_k8s_json_parsers" {
     assert_str_eq(k8s_json_extract_data_val(cm, "flag"), "on")
     let svc = "{\"metadata\":{\"name\":\"api\"},\"spec\":{\"type\":\"ClusterIP\",\"clusterIP\":\"10.43.0.10\"}}"
     assert_contains(k8s_json_service_summary(svc), "clusterIP: 10.43.0.10")
+}
+
+test "e2e_kubeconfig_oidc_exec_and_context_namespace" {
+    let oidc_kc = "apiVersion: v1\nclusters:\n- cluster:\n    server: https://10.121.0.132:6443\n  name: cy1-service-03\ncontexts:\n- context:\n    cluster: cy1-service-03\n    namespace: prod-ns\n    user: oidc\n  name: cy1-service-03\ncurrent-context: cy1-service-03\nkind: Config\nusers:\n- name: oidc\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1beta1\n      args:\n      - oidc-login\n      - get-token\n      - --skip-open-browser\n      command: kubectl\n      env: null\n      interactiveMode: IfAvailable\n"
+    let cfg = k8s_parse_kubeconfig_str(oidc_kc)
+    assert_eq(cfg.ok, 1)
+    assert_str_eq(cfg.host, "10.121.0.132")
+    assert_eq(cfg.port, 6443)
+    assert_str_eq(cfg.namespace, "prod-ns")
+    assert_str_eq(cfg.exec_cmd, "kubectl")
+    assert_eq(svec_len(cfg.exec_args), 3)
+    assert_str_eq(svec_get(cfg.exec_args, 0), "oidc-login")
+    assert_str_eq(svec_get(cfg.exec_args, 1), "get-token")
+    assert_str_eq(svec_get(cfg.exec_args, 2), "--skip-open-browser")
+    let tmp = test_tempdir()
+    let kc_path = test_path_join(tmp, "kc.yaml")
+    let live_kc = "apiVersion: v1\nclusters:\n- cluster:\n    server: http://127.0.0.1:6443\n  name: c1\ncontexts:\n- context:\n    cluster: c1\n    namespace: custom-ns\n    user: u1\n  name: c1\ncurrent-context: c1\nusers:\n- name: u1\n  user:\n    exec:\n      command: /bin/sh\n      args:\n      - -c\n      - 'printf \"%s\" \"{\\\"kind\\\":\\\"ExecCredential\\\",\\\"status\\\":{\\\"token\\\":\\\"oidc-live-tok-99\\\"}}\"'\n      env: null\n"
+    let _ = fs_write_str(kc_path, live_kc)
+    let loaded = k8s_load_config(kc_path)
+    assert_eq(loaded.ok, 1)
+    assert_str_eq(loaded.namespace, "custom-ns")
+    assert_str_eq(loaded.bearer_token, "oidc-live-tok-99")
 }

@@ -48,7 +48,7 @@ chip [OPTIONS] [TARGET[:REMOTE_PATH]] [-- <COMMAND>...]
 | `--push-stub <path>`   | `-P`  | —                 | `""`                                     | Upload/inject a local Linux `back9-stub` over SSH or `docker`/`podman cp` |
 | `--arch <system>`      | `-a`  | —                 | auto-detected                            | Target Linux arch (`x86_64-linux` or `aarch64-linux`)                     |
 | `--container <name>`   | `-c`  | `BACK9_CONTAINER` | auto-detected                            | Target Kubernetes container name (auto-detected from pod spec if empty)   |
-| `--image <ref>`        | `-i`  | —                 | `ghcr.io/jpetrucciani/back9-stub:v0.2.1` | Sidecar / EphemeralContainer image containing `/back9-stub`               |
+| `--image <ref>`        | `-i`  | —                 | `ghcr.io/jpetrucciani/back9-stub:v0.2.2` | Sidecar / EphemeralContainer image containing `/back9-stub`               |
 | `--ephemeral <name>`   | `-e`  | —                 | `""`                                     | Attach to an already-running ephemeral container name                     |
 | `--kubeconfig <path>`  | `-k`  | —                 | `$KUBECONFIG` / `~/.kube/config`         | Path to kubeconfig file                                                   |
 | `--kubectl`            | `-K`  | —                 | `false`                                  | Use `kubectl exec -i` transport instead of direct TLS WebSocket           |

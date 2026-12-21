@@ -376,9 +376,9 @@ fn fore_spawn_container_stub(opts: ForeContainerOpts) -> i64
     let cname = opts.container_ref
     let target_arch = mux_container_arch(rt, opts.arch_opt)
     if opts.force_sidecar == 0 {
-        let local_stub = mux_ensure_linux_stub(opts.push_stub_opt, target_arch, "0.2.1")
+        let local_stub = mux_ensure_linux_stub(opts.push_stub_opt, target_arch, "0.2.2")
         if local_stub.len() > 0 {
-            let remote_stub = "/tmp/.back9-stub-0.2.1"
+            let remote_stub = "/tmp/.back9-stub-0.2.2"
             let cp_args = svec_new()
             let _ = svec_push(cp_args, "cp")
             let _ = svec_push(cp_args, local_stub)
@@ -428,7 +428,7 @@ fn fore_spawn_container_stub(opts: ForeContainerOpts) -> i64
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("fore", "0.2.1", "Remote Compute, Local Filesystem across SSH, K8s pods, and Docker/Podman (back9)")
+    let app = cli_new("fore", "0.2.2", "Remote Compute, Local Filesystem across SSH, K8s pods, and Docker/Podman (back9)")
     let _ = cli_path_opt(app, "mount", "m", "Local directory exposed over 9P2000.L", cwd_str())
     let _ = cli_env(app, "mount", "BACK9_MOUNT")
     let _ = cli_path_opt(app, "stub", "s", "Path to local back9-stub binary for live stdio mux", "")
@@ -438,7 +438,7 @@ pub fn main() -> i64
     let _ = cli_opt(app, "arch", "a", "Target Linux arch for auto-fetched back9-stub (x86_64-linux or aarch64-linux)", "")
     let _ = cli_opt(app, "container", "c", "Target Kubernetes container name (auto-detected if empty)", "")
     let _ = cli_env(app, "container", "BACK9_CONTAINER")
-    let _ = cli_opt(app, "image", "i", "Sidecar/EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.1")
+    let _ = cli_opt(app, "image", "i", "Sidecar/EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.2")
     let _ = cli_opt(app, "ephemeral", "e", "Attach to an already-running ephemeral container name", "")
     let _ = cli_path_opt(app, "kubeconfig", "k", "Path to kubeconfig file (defaults to $KUBECONFIG or ~/.kube/config)", "")
     let _ = cli_flag(app, "kubectl", "K", "Use `kubectl exec -i` transport instead of direct TLS WebSocket")
@@ -529,7 +529,7 @@ pub fn main() -> i64
             if str_starts_with(ssh_target, "ssh://") == 1 {
                 ssh_target = str_slice(ssh_target, 6, ssh_target.len())
             }
-            let h = mux_ssh_spawn_stub(ssh_target, "0.2.1", "fore", remote_stub_opt, push_stub_opt)
+            let h = mux_ssh_spawn_stub(ssh_target, "0.2.2", "fore", remote_stub_opt, push_stub_opt)
             if h < 0 {
                 let _ = eprint_str(f"fore error: failed to spawn/bootstrap ssh to `{ssh_target}`")
                 return 1
@@ -540,7 +540,7 @@ pub fn main() -> i64
         if str_starts_with(pod_spec, "k8s://") == 1 {
             pod_spec = str_slice(pod_spec, 6, pod_spec.len())
         }
-        var ns = "default"
+        var ns = ""
         var pod = pod_spec
         let slash = str_index_of(pod_spec, "/")
         if slash > 0 {
@@ -548,6 +548,9 @@ pub fn main() -> i64
             pod = str_slice(pod_spec, slash + 1, pod_spec.len())
         }
         if use_kubectl == 1 {
+            if ns.len() == 0 {
+                ns = "default"
+            }
             var cname = container
             if existing_ec.len() > 0 {
                 cname = existing_ec
@@ -584,6 +587,9 @@ pub fn main() -> i64
         if cfg.ok == 0 {
             let _ = eprint_str("fore error: unable to load kubeconfig (set --kubeconfig or $KUBECONFIG)")
             return 1
+        }
+        if ns.len() == 0 {
+            ns = cfg.namespace
         }
         var ec_name = existing_ec
         if ec_name.len() == 0 {

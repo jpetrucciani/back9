@@ -1247,16 +1247,46 @@ fn stub_serve_stdio_dispatch(mode: Str, force_tier3: i64, root_dir: Str) -> i64
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("back9-stub", "0.2.1", "Tiny static remote sidecar for fore, wedge, hook, chip, and slice")
+    let app = cli_new("back9-stub", "0.2.2", "Tiny static remote sidecar for fore, wedge, hook, chip, and slice")
     let _ = cli_opt(app, "mode", "m", "Operating mode", "fore")
     let _ = cli_choices(app, "mode", "fore,wedge,hook,chip,slice")
     let _ = cli_env(app, "mode", "BACK9_MODE")
     let _ = cli_path_opt(app, "root", "r", "Root directory to serve", cwd_str())
     let _ = cli_flag(app, "stdio", "s", "Serve binary back9-mux directly on stdin/stdout")
+    let _ = cli_flag(app, "hold", "H", "Stay alive as an idle EphemeralContainer PID 1 until SIGINT/SIGTERM")
     let _ = cli_flag(app, "tier3", "3", "Force Tier-3 zero-privilege 9P2000.L materialization in fore and wedge modes")
     let m = cli_parse(app)
     if cli_handled(m) != 0 {
         return cli_exit_code(m)
+    }
+    if cli_has(m, "hold") == 1 {
+        let _ = sys_install_signals()
+        var sp = -1
+        var lfd = -1
+        var rfd = -1
+        trusted {
+            sp = fd_socketpair()
+            lfd = fd_pair_left(sp)
+            rfd = fd_pair_right(sp)
+        }
+        var ticks = 0
+        while ticks < 18000 {
+            let sig = sys_poll_signal()
+            if sig == 2 || sig == 15 {
+                break
+            }
+            let _ = sys_poll_fd(lfd, 200)
+            ticks = ticks + 1
+        }
+        trusted {
+            if lfd >= 0 {
+                let _ = fd_close(lfd)
+            }
+            if rfd >= 0 {
+                let _ = fd_close(rfd)
+            }
+        }
+        return 0
     }
     let mode = cli_get(m, "mode")
     let root_dir = cli_get(m, "root")

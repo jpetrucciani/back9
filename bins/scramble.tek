@@ -248,7 +248,7 @@ fn scr_hash_str(s: Str) -> i64 {
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("scramble", "0.2.1", "Selector-wide multi-pod & multi-container fan-out (`ps`, `logs`, `exec`) (back9)")
+    let app = cli_new("scramble", "0.2.2", "Selector-wide multi-pod & multi-container fan-out (`ps`, `logs`, `exec`) (back9)")
     let _ = cli_opt(app, "namespace", "n", "Kubernetes namespace (overrides k8s://<ns>/...)", "")
     let _ = cli_env(app, "namespace", "BACK9_NAMESPACE")
     let _ = cli_opt(app, "selector", "l", "Kubernetes label selector (e.g. `app=api,env=prod`) or Docker name/label filter", "")
@@ -356,7 +356,7 @@ pub fn main() -> i64
         }
         return 1
     }
-    var ns = "default"
+    var ns = ""
     var selector = ""
     if target_arg.len() > 0 {
         var rest = target_arg
@@ -383,6 +383,9 @@ pub fn main() -> i64
     if cfg.ok == 0 {
         let _ = eprint_str("scramble error: unable to load kubeconfig (set --kubeconfig, $KUBECONFIG, or --api-url)")
         return 1
+    }
+    if ns.len() == 0 {
+        ns = cfg.namespace
     }
     let pods = scr_list_k8s_pods(cfg, ns, selector)
     if svec_len(pods) == 0 {

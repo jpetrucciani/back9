@@ -42,6 +42,7 @@ back9-stub [OPTIONS]
 | `--mode <mode>` | `-m`  | `BACK9_MODE` | `fore`  | Operating mode (`fore`, `wedge`, `hook`, `chip`, `slice`)                          |
 | `--root <dir>`  | `-r`  | —            | `$PWD`  | Root directory to serve                                                            |
 | `--stdio`       | `-s`  | —            | `false` | Serve binary `back9-mux` directly on `stdin`/`stdout`                              |
+| `--hold`        | `-H`  | —            | `false` | Stay alive as an idle EphemeralContainer PID 1 until `SIGINT`/`SIGTERM`            |
 | `--tier3`       | `-3`  | —            | `false` | Force Tier-3 zero-privilege `9P2000.L` materialization in `fore` and `wedge` modes |
 
 Shared flags (`-h`/`--help`, `-V`/`--version`, `--completions <shell>`, `--manpage`, `--mcp-serve`) are available on every `back9` binary.

@@ -33,7 +33,7 @@ pub fn k8s_build_ephemeral_patch_named(name: Str, target_container: Str, image: 
     if target_container.len() > 0 {
         tc = f"\"targetContainerName\":\"{target_container}\","
     }
-    return f"{{\"spec\":{{\"ephemeralContainers\":[{{\"name\":\"{name}\",{tc}\"image\":\"{image}\",\"command\":[\"/back9-stub\",\"--mode\",\"{mode}\",\"--stdio\"],\"stdin\":true,\"tty\":false}}]}}}}"
+    return f"{{\"spec\":{{\"ephemeralContainers\":[{{\"name\":\"{name}\",{tc}\"image\":\"{image}\",\"command\":[\"/back9-stub\",\"--hold\"],\"stdin\":false,\"tty\":false}}]}}}}"
 }
 
 fn net_bytes_to_buf(b: Bytes) -> i64 {
@@ -91,6 +91,19 @@ fn net_strip_quotes(s: Str) -> Str {
     return t
 }
 
+fn net_line_indent(line: Str) -> i64 {
+    let b = bytes_from_str(line)
+    let n = bytes_len(b)
+    var i = 0
+    while i < n {
+        if bytes_get_u8(b, i) != 32 {
+            break
+        }
+        i = i + 1
+    }
+    return i
+}
+
 fn net_yaml_val(line: Str, key: Str) -> Str {
     let trimmed = line.trim()
     var work = trimmed
@@ -110,10 +123,14 @@ pub struct K8sConfig {
     pub host: Str,
     pub port: i64,
     pub base_path: Str,
+    pub namespace: Str,
     pub ca_pem: Str,
     pub client_cert_pem: Str,
     pub client_key_pem: Str,
     pub bearer_token: Str,
+    pub exec_cmd: Str,
+    pub exec_args: StrVec,
+    pub exec_env: StrVec,
     pub ok: i64,
 }
 
@@ -152,7 +169,7 @@ pub fn k8s_parse_server_url(server: Str) -> K8sConfig {
     if host.len() > 0 {
         ok_flag = 1
     }
-    return K8sConfig { server: server, scheme: scheme, host: host, port: port, base_path: base_path, ca_pem: "", client_cert_pem: "", client_key_pem: "", bearer_token: "", ok: ok_flag }
+    return K8sConfig { server: server, scheme: scheme, host: host, port: port, base_path: base_path, namespace: "default", ca_pem: "", client_cert_pem: "", client_key_pem: "", bearer_token: "", exec_cmd: "", exec_args: svec_new(), exec_env: svec_new(), ok: ok_flag }
 }
 
 pub fn k8s_parse_kubeconfig_str(yaml: Str) -> K8sConfig {
@@ -170,28 +187,41 @@ pub fn k8s_parse_kubeconfig_str(yaml: Str) -> K8sConfig {
     }
     var target_cluster = ""
     var target_user = ""
+    var target_ns = ""
     var section = ""
     var item_cluster = ""
     var item_user = ""
+    var item_ns = ""
     var item_name = ""
+    var ctx_list_indent = -1
     i = 0
     while i < n {
         let line = str_split_get(yaml, "\n", i)
         let tr = line.trim()
-        if str_starts_with(line, "contexts:") == 1 {
+        let ind = net_line_indent(line)
+        if ind == 0 && str_starts_with(line, "contexts:") == 1 {
             section = "contexts"
-        } else if str_starts_with(line, "clusters:") == 1 {
-            section = "clusters"
-        } else if str_starts_with(line, "users:") == 1 {
-            section = "users"
-        } else if section.eq("contexts") == 1 {
-            if str_starts_with(tr, "- ") == 1 {
+            ctx_list_indent = -1
+        } else if ind == 0 && (str_starts_with(line, "clusters:") == 1 || str_starts_with(line, "users:") == 1) {
+            if section.eq("contexts") == 1 && item_name.len() > 0 && (cur_ctx.len() == 0 || item_name.eq(cur_ctx) == 1) && target_cluster.len() == 0 {
+                target_cluster = item_cluster
+                target_user = item_user
+                target_ns = item_ns
+            }
+            section = ""
+        } else if section.eq("contexts") == 1 && tr.len() > 0 && str_starts_with(tr, "#") == 0 {
+            if str_starts_with(tr, "- ") == 1 && (ctx_list_indent < 0 || ind <= ctx_list_indent) {
+                if ctx_list_indent < 0 {
+                    ctx_list_indent = ind
+                }
                 if item_name.len() > 0 && (cur_ctx.len() == 0 || item_name.eq(cur_ctx) == 1) && target_cluster.len() == 0 {
                     target_cluster = item_cluster
                     target_user = item_user
+                    target_ns = item_ns
                 }
                 item_cluster = ""
                 item_user = ""
+                item_ns = ""
                 item_name = ""
             }
             let c = net_yaml_val(line, "cluster")
@@ -202,6 +232,10 @@ pub fn k8s_parse_kubeconfig_str(yaml: Str) -> K8sConfig {
             if u.len() > 0 {
                 item_user = u
             }
+            let ns_v = net_yaml_val(line, "namespace")
+            if ns_v.len() > 0 {
+                item_ns = ns_v
+            }
             let nm = net_yaml_val(line, "name")
             if nm.len() > 0 {
                 item_name = nm
@@ -209,9 +243,10 @@ pub fn k8s_parse_kubeconfig_str(yaml: Str) -> K8sConfig {
         }
         i = i + 1
     }
-    if item_name.len() > 0 && (cur_ctx.len() == 0 || item_name.eq(cur_ctx) == 1) && target_cluster.len() == 0 {
+    if section.eq("contexts") == 1 && item_name.len() > 0 && (cur_ctx.len() == 0 || item_name.eq(cur_ctx) == 1) && target_cluster.len() == 0 {
         target_cluster = item_cluster
         target_user = item_user
+        target_ns = item_ns
     }
     var server = ""
     var ca_pem = ""
@@ -220,22 +255,28 @@ pub fn k8s_parse_kubeconfig_str(yaml: Str) -> K8sConfig {
     var cur_ca = ""
     var cur_caf = ""
     var cur_nm = ""
+    var cls_list_indent = -1
     section = ""
     i = 0
     while i < n {
         let line = str_split_get(yaml, "\n", i)
         let tr = line.trim()
-        if str_starts_with(line, "clusters:") == 1 {
+        let ind = net_line_indent(line)
+        if ind == 0 && str_starts_with(line, "clusters:") == 1 {
             section = "clusters"
-        } else if str_starts_with(line, "contexts:") == 1 || str_starts_with(line, "users:") == 1 {
+            cls_list_indent = -1
+        } else if ind == 0 && (str_starts_with(line, "contexts:") == 1 || str_starts_with(line, "users:") == 1) {
             if section.eq("clusters") == 1 && cur_srv.len() > 0 && (target_cluster.len() == 0 || cur_nm.eq(target_cluster) == 1) && server.len() == 0 {
                 server = cur_srv
                 ca_pem = cur_ca
                 ca_file = cur_caf
             }
             section = ""
-        } else if section.eq("clusters") == 1 {
-            if str_starts_with(tr, "- ") == 1 {
+        } else if section.eq("clusters") == 1 && tr.len() > 0 && str_starts_with(tr, "#") == 0 {
+            if str_starts_with(tr, "- ") == 1 && (cls_list_indent < 0 || ind <= cls_list_indent) {
+                if cls_list_indent < 0 {
+                    cls_list_indent = ind
+                }
                 if cur_srv.len() > 0 && (target_cluster.len() == 0 || cur_nm.eq(target_cluster) == 1) && server.len() == 0 {
                     server = cur_srv
                     ca_pem = cur_ca
@@ -276,24 +317,57 @@ pub fn k8s_parse_kubeconfig_str(yaml: Str) -> K8sConfig {
     var token = ""
     var cert_pem = ""
     var key_pem = ""
+    var exec_cmd = ""
+    let exec_args = svec_new()
+    let exec_env = svec_new()
     var cur_tok = ""
     var cur_cert = ""
     var cur_key = ""
     var cur_certf = ""
     var cur_keyf = ""
     var cur_unm = ""
+    var cur_ecmd = ""
+    var cur_eargs_csv = ""
+    var cur_eenv_csv = ""
+    var usr_list_indent = -1
+    var in_exec = 0
+    var exec_indent = -1
+    var in_exec_args = 0
+    var args_indent = -1
+    var in_exec_env = 0
+    var env_indent = -1
+    var pending_env_name = ""
+    var user_found = 0
     section = ""
     i = 0
     while i < n {
         let line = str_split_get(yaml, "\n", i)
         let tr = line.trim()
-        if str_starts_with(line, "users:") == 1 {
+        let ind = net_line_indent(line)
+        if ind == 0 && str_starts_with(line, "users:") == 1 {
             section = "users"
-        } else if str_starts_with(line, "clusters:") == 1 || str_starts_with(line, "contexts:") == 1 {
-            if section.eq("users") == 1 && (target_user.len() == 0 || cur_unm.eq(target_user) == 1) && token.len() == 0 && cert_pem.len() == 0 {
+            usr_list_indent = -1
+        } else if ind == 0 && (str_starts_with(line, "clusters:") == 1 || str_starts_with(line, "contexts:") == 1) {
+            if section.eq("users") == 1 && user_found == 0 && cur_unm.len() > 0 && (target_user.len() == 0 || cur_unm.eq(target_user) == 1) {
+                user_found = 1
                 token = cur_tok
                 cert_pem = cur_cert
                 key_pem = cur_key
+                exec_cmd = cur_ecmd
+                if cur_eargs_csv.len() > 0 {
+                    var ai = 0
+                    while ai < str_split_count(cur_eargs_csv, "\x1f") {
+                        let _ = svec_push(exec_args, str_split_get(cur_eargs_csv, "\x1f", ai))
+                        ai = ai + 1
+                    }
+                }
+                if cur_eenv_csv.len() > 0 {
+                    var ei = 0
+                    while ei < str_split_count(cur_eenv_csv, "\x1f") {
+                        let _ = svec_push(exec_env, str_split_get(cur_eenv_csv, "\x1f", ei))
+                        ei = ei + 1
+                    }
+                }
                 if cert_pem.len() == 0 && cur_certf.len() > 0 && fs_lstat_mode(cur_certf) >= 0 {
                     cert_pem = fs_read_str(cur_certf)
                 }
@@ -302,12 +376,31 @@ pub fn k8s_parse_kubeconfig_str(yaml: Str) -> K8sConfig {
                 }
             }
             section = ""
-        } else if section.eq("users") == 1 {
-            if str_starts_with(tr, "- ") == 1 {
-                if (target_user.len() == 0 || cur_unm.eq(target_user) == 1) && token.len() == 0 && cert_pem.len() == 0 && cur_unm.len() > 0 {
+        } else if section.eq("users") == 1 && tr.len() > 0 && str_starts_with(tr, "#") == 0 {
+            if str_starts_with(tr, "- ") == 1 && (usr_list_indent < 0 || ind <= usr_list_indent) {
+                if usr_list_indent < 0 {
+                    usr_list_indent = ind
+                }
+                if user_found == 0 && cur_unm.len() > 0 && (target_user.len() == 0 || cur_unm.eq(target_user) == 1) {
+                    user_found = 1
                     token = cur_tok
                     cert_pem = cur_cert
                     key_pem = cur_key
+                    exec_cmd = cur_ecmd
+                    if cur_eargs_csv.len() > 0 {
+                        var ai = 0
+                        while ai < str_split_count(cur_eargs_csv, "\x1f") {
+                            let _ = svec_push(exec_args, str_split_get(cur_eargs_csv, "\x1f", ai))
+                            ai = ai + 1
+                        }
+                    }
+                    if cur_eenv_csv.len() > 0 {
+                        var ei = 0
+                        while ei < str_split_count(cur_eenv_csv, "\x1f") {
+                            let _ = svec_push(exec_env, str_split_get(cur_eenv_csv, "\x1f", ei))
+                            ei = ei + 1
+                        }
+                    }
                     if cert_pem.len() == 0 && cur_certf.len() > 0 && fs_lstat_mode(cur_certf) >= 0 {
                         cert_pem = fs_read_str(cur_certf)
                     }
@@ -321,38 +414,124 @@ pub fn k8s_parse_kubeconfig_str(yaml: Str) -> K8sConfig {
                 cur_certf = ""
                 cur_keyf = ""
                 cur_unm = ""
+                cur_ecmd = ""
+                cur_eargs_csv = ""
+                cur_eenv_csv = ""
+                in_exec = 0
+                exec_indent = -1
+                in_exec_args = 0
+                args_indent = -1
+                in_exec_env = 0
+                env_indent = -1
+                pending_env_name = ""
             }
-            let tk = net_yaml_val(line, "token")
-            if tk.len() > 0 {
-                cur_tok = tk
+            if in_exec == 1 && ind <= exec_indent {
+                in_exec = 0
+                in_exec_args = 0
+                in_exec_env = 0
             }
-            let cd = net_yaml_val(line, "client-certificate-data")
-            if cd.len() > 0 {
-                cur_cert = bytes_to_str(base64_decode(cd))
+            if in_exec_args == 1 && ind < args_indent {
+                in_exec_args = 0
             }
-            let kd = net_yaml_val(line, "client-key-data")
-            if kd.len() > 0 {
-                cur_key = bytes_to_str(base64_decode(kd))
+            if in_exec_env == 1 && ind < env_indent {
+                in_exec_env = 0
             }
-            let cf = net_yaml_val(line, "client-certificate")
-            if cf.len() > 0 {
-                cur_certf = cf
-            }
-            let kf = net_yaml_val(line, "client-key")
-            if kf.len() > 0 {
-                cur_keyf = kf
-            }
-            let nm = net_yaml_val(line, "name")
-            if nm.len() > 0 {
-                cur_unm = nm
+            if tr.eq("exec:") == 1 {
+                in_exec = 1
+                exec_indent = ind
+                in_exec_args = 0
+                in_exec_env = 0
+            } else if in_exec == 1 && str_starts_with(tr, "args:") == 1 {
+                in_exec_args = 1
+                in_exec_env = 0
+                args_indent = ind
+            } else if in_exec == 1 && str_starts_with(tr, "env:") == 1 {
+                in_exec_args = 0
+                let ev = str_slice(tr, 4, tr.len()).trim()
+                if ev.eq("null") == 1 || ev.eq("[]") == 1 {
+                    in_exec_env = 0
+                } else {
+                    in_exec_env = 1
+                    env_indent = ind
+                }
+            } else if in_exec_args == 1 && str_starts_with(tr, "- ") == 1 {
+                let arg_v = net_strip_quotes(str_slice(tr, 2, tr.len()))
+                if cur_eargs_csv.len() == 0 {
+                    cur_eargs_csv = arg_v
+                } else {
+                    cur_eargs_csv = f"{cur_eargs_csv}\x1f{arg_v}"
+                }
+            } else if in_exec_env == 1 {
+                let en = net_yaml_val(line, "name")
+                if en.len() > 0 {
+                    pending_env_name = en
+                }
+                let ev = net_yaml_val(line, "value")
+                if ev.len() > 0 && pending_env_name.len() > 0 {
+                    let kv = f"{pending_env_name}={ev}"
+                    if cur_eenv_csv.len() == 0 {
+                        cur_eenv_csv = kv
+                    } else {
+                        cur_eenv_csv = f"{cur_eenv_csv}\x1f{kv}"
+                    }
+                    pending_env_name = ""
+                }
+            } else if in_exec == 1 {
+                let cmd_v = net_yaml_val(line, "command")
+                if cmd_v.len() > 0 {
+                    cur_ecmd = cmd_v
+                }
+                if str_starts_with(tr, "- ") == 0 {
+                    in_exec_args = 0
+                }
+            } else {
+                let tk = net_yaml_val(line, "token")
+                if tk.len() > 0 {
+                    cur_tok = tk
+                }
+                let cd = net_yaml_val(line, "client-certificate-data")
+                if cd.len() > 0 {
+                    cur_cert = bytes_to_str(base64_decode(cd))
+                }
+                let kd = net_yaml_val(line, "client-key-data")
+                if kd.len() > 0 {
+                    cur_key = bytes_to_str(base64_decode(kd))
+                }
+                let cf = net_yaml_val(line, "client-certificate")
+                if cf.len() > 0 {
+                    cur_certf = cf
+                }
+                let kf = net_yaml_val(line, "client-key")
+                if kf.len() > 0 {
+                    cur_keyf = kf
+                }
+                let nm = net_yaml_val(line, "name")
+                if nm.len() > 0 && ind <= usr_list_indent + 2 {
+                    cur_unm = nm
+                }
             }
         }
         i = i + 1
     }
-    if section.eq("users") == 1 && (target_user.len() == 0 || cur_unm.eq(target_user) == 1) && token.len() == 0 && cert_pem.len() == 0 {
+    if section.eq("users") == 1 && user_found == 0 && cur_unm.len() > 0 && (target_user.len() == 0 || cur_unm.eq(target_user) == 1) {
         token = cur_tok
         cert_pem = cur_cert
         key_pem = cur_key
+        exec_cmd = cur_ecmd
+        if cur_eargs_csv.len() > 0 {
+            var ai = 0
+            while ai < str_split_count(cur_eargs_csv, "\x1f") {
+                let _ = svec_push(exec_args, str_split_get(cur_eargs_csv, "\x1f", ai))
+                ai = ai + 1
+            }
+        }
+        if cur_eenv_csv.len() > 0 {
+            var ei = 0
+            while ei < str_split_count(cur_eenv_csv, "\x1f") {
+                let _ = svec_push(exec_env, str_split_get(cur_eenv_csv, "\x1f", ei))
+                ei = ei + 1
+            }
+        }
         if cert_pem.len() == 0 && cur_certf.len() > 0 && fs_lstat_mode(cur_certf) >= 0 {
             cert_pem = fs_read_str(cur_certf)
         }
@@ -361,31 +540,123 @@ pub fn k8s_parse_kubeconfig_str(yaml: Str) -> K8sConfig {
         }
     }
     var cfg = k8s_parse_server_url(server)
+    if target_ns.len() > 0 {
+        cfg.namespace = target_ns
+    }
     cfg.ca_pem = ca_pem
     cfg.client_cert_pem = cert_pem
     cfg.client_key_pem = key_pem
     cfg.bearer_token = token
+    cfg.exec_cmd = exec_cmd
+    cfg.exec_args = exec_args
+    cfg.exec_env = exec_env
     return cfg
 }
 
-pub fn k8s_load_config(explicit_path: Str) -> K8sConfig {
-    var path = explicit_path
-    if path.len() == 0 {
-        let kc = env_get("KUBECONFIG")
-        if kc.len() > 0 {
-            path = str_split_get(kc, ":", 0)
-        } else {
-            let home = env_get("HOME")
-            if home.len() > 0 {
-                path = f"{home}/.kube/config"
+pub fn k8s_resolve_exec_auth(inout cfg: K8sConfig) -> i64
+    needs { SysRaw }
+{
+    if cfg.exec_cmd.len() == 0 || cfg.bearer_token.len() > 0 || cfg.client_cert_pem.len() > 0 {
+        return 0
+    }
+    var h = -1
+    trusted {
+        h = proc_spawn(cfg.exec_cmd, cfg.exec_args, "", cfg.exec_env)
+    }
+    if h < 0 {
+        let _ = eprint_str(f"k8s error: failed to run kubeconfig exec credential helper `{cfg.exec_cmd}`")
+        return -1
+    }
+    let out_b = bytes_new()
+    let err_b = bytes_new()
+    trusted {
+        let _ = proc_close_stdin(h)
+        let ofd = proc_stdout_fd(h)
+        let efd = proc_stderr_fd(h)
+        while true {
+            let c = fd_read(ofd, 8192)
+            if bytes_len(c) == 0 {
+                break
             }
+            let _ = bytes_push_bytes(out_b, c)
+        }
+        while true {
+            let c = fd_read(efd, 8192)
+            if bytes_len(c) == 0 {
+                break
+            }
+            let _ = bytes_push_bytes(err_b, c)
         }
     }
-    if path.len() == 0 || fs_lstat_mode(path) < 0 {
+    let rc = proc_wait(h)
+    if rc != 0 {
+        let emsg = bytes_to_str(err_b).trim()
+        let _ = eprint_str(f"k8s error: exec credential helper `{cfg.exec_cmd}` exited {rc}: {emsg}")
+        return -1
+    }
+    let raw = bytes_to_str(out_b).trim()
+    let st_obj = k8s_json_field_obj(raw, "status")
+    if st_obj.len() == 0 {
+        let _ = eprint_str(f"k8s error: exec credential helper `{cfg.exec_cmd}` returned invalid ExecCredential JSON")
+        return -1
+    }
+    let tok = k8s_json_field_str(st_obj, "token")
+    if tok.len() > 0 {
+        cfg.bearer_token = tok
+    }
+    let cert = k8s_json_field_str(st_obj, "clientCertificateData")
+    if cert.len() > 0 {
+        cfg.client_cert_pem = cert
+    }
+    let key = k8s_json_field_str(st_obj, "clientKeyData")
+    if key.len() > 0 {
+        cfg.client_key_pem = key
+    }
+    return 1
+}
+
+pub fn k8s_load_config(explicit_path: Str) -> K8sConfig
+    needs { SysRaw }
+{
+    if explicit_path.len() > 0 {
+        if fs_lstat_mode(explicit_path) < 0 {
+            return k8s_parse_server_url("")
+        }
+        var cfg = k8s_parse_kubeconfig_str(fs_read_str(explicit_path))
+        if cfg.ok == 1 {
+            let _ = k8s_resolve_exec_auth(inout cfg)
+        }
+        return cfg
+    }
+    let kc = env_get("KUBECONFIG")
+    if kc.len() > 0 {
+        let n = str_split_count(kc, ":")
+        var i = 0
+        while i < n {
+            let p = str_split_get(kc, ":", i).trim()
+            if p.len() > 0 && fs_lstat_mode(p) >= 0 {
+                var cfg = k8s_parse_kubeconfig_str(fs_read_str(p))
+                if cfg.ok == 1 {
+                    let _ = k8s_resolve_exec_auth(inout cfg)
+                    return cfg
+                }
+            }
+            i = i + 1
+        }
         return k8s_parse_server_url("")
     }
-    let raw = fs_read_str(path)
-    return k8s_parse_kubeconfig_str(raw)
+    let home = env_get("HOME")
+    if home.len() > 0 {
+        let p = f"{home}/.kube/config"
+        if fs_lstat_mode(p) >= 0 {
+            var cfg = k8s_parse_kubeconfig_str(fs_read_str(p))
+            if cfg.ok == 1 {
+                let _ = k8s_resolve_exec_auth(inout cfg)
+            }
+            return cfg
+        }
+    }
+    return k8s_parse_server_url("")
 }
 
 pub struct K8sHttpResp {
@@ -450,7 +721,7 @@ pub fn k8s_http_request(cfg: K8sConfig, method: Str, path: Str, content_type: St
         ct = f"Content-Type: {content_type}\r\n"
     }
     let body_b = bytes_from_str(body)
-    let req = f"{method} {full_path} HTTP/1.1\r\nHost: {cfg.host}:{cfg.port}\r\nUser-Agent: back9/0.2.0\r\nAccept: application/json\r\n{auth}{ct}Content-Length: {bytes_len(body_b)}\r\nConnection: close\r\n\r\n{body}"
+    let req = f"{method} {full_path} HTTP/1.1\r\nHost: {cfg.host}:{cfg.port}\r\nUser-Agent: back9/0.2.2\r\nAccept: application/json\r\n{auth}{ct}Content-Length: {bytes_len(body_b)}\r\nConnection: close\r\n\r\n{body}"
     let req_buf = buf_from_str(req)
     let rx_buf = buf_new(4096)
     var is_tls = 0
@@ -665,6 +936,8 @@ pub fn k8s_ws_connect(cfg: K8sConfig, path: Str) -> K8sWsConn {
     }
     let hdr_str = buf_to_str(rx_buf, 0, hdr_end)
     if hdr_str.contains(" 101 ") == 0 || hdr_str.contains(expected_accept) == 0 {
+        let first_line = str_split_get(hdr_str, "\r\n", 0)
+        let _ = eprint_str(f"k8s error: WebSocket upgrade rejected ({first_line})")
         let _ = k8s_ws_close(inout conn)
         return conn
     }
@@ -838,15 +1111,79 @@ pub fn k8s_extract_first_container_name(pod_json: Str) -> Str {
     return ""
 }
 
+fn k8s_ephemeral_status_state(pod_json: Str, ec_name: Str) -> Str {
+    let status = k8s_json_field_obj(pod_json, "status")
+    if status.len() == 0 {
+        return ""
+    }
+    let sb = bytes_from_str(status)
+    let start = k8s_json_skip_ws(sb, 0)
+    let end = k8s_json_find_matching(sb, start, 123, 125)
+    if end < 0 {
+        return ""
+    }
+    let arr = k8s_json_find_obj_field(sb, start, end, "ephemeralContainerStatuses")
+    if arr < 0 || arr >= end || bytes_get_u8(sb, arr) != 91 {
+        return ""
+    }
+    let aend = k8s_json_find_matching(sb, arr, 91, 93)
+    if aend < 0 {
+        return ""
+    }
+    var i = k8s_json_skip_ws(sb, arr + 1)
+    while i < aend {
+        if bytes_get_u8(sb, i) != 123 {
+            break
+        }
+        let oend = k8s_json_find_matching(sb, i, 123, 125)
+        if oend < 0 || oend >= aend {
+            break
+        }
+        let item = bytes_to_str(bytes_slice(sb, i, oend + 1))
+        if k8s_json_field_str(item, "name").eq(ec_name) == 1 {
+            let st_obj = k8s_json_field_obj(item, "state")
+            if st_obj.len() == 0 {
+                return ""
+            }
+            if k8s_json_field_obj(st_obj, "running").len() > 0 {
+                return "running"
+            }
+            let term = k8s_json_field_obj(st_obj, "terminated")
+            if term.len() > 0 {
+                let reason = k8s_json_field_str(term, "reason")
+                let msg = k8s_json_field_str(term, "message")
+                return f"terminated:{reason}:{msg}"
+            }
+            let wait = k8s_json_field_obj(st_obj, "waiting")
+            if wait.len() > 0 {
+                let reason = k8s_json_field_str(wait, "reason")
+                let msg = k8s_json_field_str(wait, "message")
+                return f"waiting:{reason}:{msg}"
+            }
+            return ""
+        }
+        i = k8s_json_skip_ws(sb, oend + 1)
+        if i < aend && bytes_get_u8(sb, i) == 44 {
+            i = k8s_json_skip_ws(sb, i + 1)
+        } else {
+            break
+        }
+    }
+    return ""
+}
+
 pub fn k8s_detect_first_container(cfg: K8sConfig, ns: Str, pod: Str) -> Str {
     let resp = k8s_http_request(cfg, "GET", f"/api/v1/namespaces/{ns}/pods/{pod}", "", "")
     if resp.status != 200 {
+        let _ = eprint_str(f"k8s error: GET /api/v1/namespaces/{ns}/pods/{pod} -> HTTP {resp.status}: {resp.body}")
         return ""
     }
     return k8s_extract_first_container_name(resp.body)
 }
 
-pub fn k8s_attach_ephemeral_stub(cfg: K8sConfig, ns: Str, pod: Str, target_container: Str, image: Str, mode: Str) -> Str {
+pub fn k8s_attach_ephemeral_stub(cfg: K8sConfig, ns: Str, pod: Str, target_container: Str, image: Str, mode: Str) -> Str
+    needs { SysRaw }
+{
     var tgt = target_container
     if tgt.len() == 0 {
         tgt = k8s_detect_first_container(cfg, ns, pod)
@@ -856,16 +1193,74 @@ pub fn k8s_attach_ephemeral_stub(cfg: K8sConfig, ns: Str, pod: Str, target_conta
     let path = f"/api/v1/namespaces/{ns}/pods/{pod}/ephemeralcontainers"
     let resp = k8s_http_request(cfg, "PATCH", path, "application/strategic-merge-patch+json", patch)
     if resp.status < 200 || resp.status >= 300 {
+        let _ = eprint_str(f"k8s error: PATCH {path} -> HTTP {resp.status}: {resp.body}")
         return ""
     }
+    var sp = -1
+    var lfd = -1
+    var rfd = -1
+    trusted {
+        sp = fd_socketpair()
+        lfd = fd_pair_left(sp)
+        rfd = fd_pair_right(sp)
+    }
+    var last_state = ""
     var tries = 0
-    while tries < 30 {
+    while tries < 100 {
         let st = k8s_http_request(cfg, "GET", f"/api/v1/namespaces/{ns}/pods/{pod}", "", "")
-        if st.status == 200 && st.body.contains(ec_name) == 1 && st.body.contains("\"running\"") == 1 {
-            return ec_name
+        if st.status == 200 {
+            let ec_state = k8s_ephemeral_status_state(st.body, ec_name)
+            if ec_state.eq("running") == 1 {
+                trusted {
+                    if lfd >= 0 {
+                        let _ = fd_close(lfd)
+                    }
+                    if rfd >= 0 {
+                        let _ = fd_close(rfd)
+                    }
+                }
+                return ec_name
+            }
+            if str_starts_with(ec_state, "terminated:") == 1 {
+                let _ = eprint_str(f"k8s error: ephemeral container `{ec_name}` terminated ({ec_state})")
+                trusted {
+                    if lfd >= 0 {
+                        let _ = fd_close(lfd)
+                    }
+                    if rfd >= 0 {
+                        let _ = fd_close(rfd)
+                    }
+                }
+                return ""
+            }
+            if ec_state.len() > 0 {
+                last_state = ec_state
+            } else if st.body.contains(ec_name) == 1 && st.body.contains("\"ephemeralContainerStatuses\"") == 0 && st.body.contains("\"running\"") == 1 {
+                trusted {
+                    if lfd >= 0 {
+                        let _ = fd_close(lfd)
+                    }
+                    if rfd >= 0 {
+                        let _ = fd_close(rfd)
+                    }
+                }
+                return ec_name
+            }
         }
-        let _ = sys_poll_fd(-1, 200)
+        let _ = sys_poll_fd(lfd, 200)
         tries = tries + 1
+    }
+    trusted {
+        if lfd >= 0 {
+            let _ = fd_close(lfd)
+        }
+        if rfd >= 0 {
+            let _ = fd_close(rfd)
+        }
+    }
+    if last_state.len() > 0 {
+        let _ = eprint_str(f"k8s error: timed out waiting for `{ec_name}` to start ({last_state})")
+        return ""
     }
     return ec_name
 }
@@ -1392,7 +1787,9 @@ pub fn slice_parse_host_port_port(addr: Str) -> i64 {
     return str_to_i64(str_slice(s, col + 1, s.len()).trim(), 0)
 }
 
-pub fn k8s_load_config_or_url(kubeconfig_path: Str, api_url: Str) -> K8sConfig {
+pub fn k8s_load_config_or_url(kubeconfig_path: Str, api_url: Str) -> K8sConfig
+    needs { SysRaw }
+{
     if api_url.len() > 0 {
         return k8s_parse_server_url(api_url)
     }

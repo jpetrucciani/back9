@@ -178,15 +178,19 @@ fn chip_run_k8s_stdio_relay(kubeconfig_path: Str, ns: Str, pod: Str, container: 
         let _ = eprint_str("chip error: unable to load kubeconfig")
         return 1
     }
+    var eff_ns = ns
+    if eff_ns.len() == 0 {
+        eff_ns = cfg.namespace
+    }
     var ec_name = existing_ec
     if ec_name.len() == 0 {
-        ec_name = k8s_attach_ephemeral_stub(cfg, ns, pod, container, image, "chip")
+        ec_name = k8s_attach_ephemeral_stub(cfg, eff_ns, pod, container, image, "chip")
         if ec_name.len() == 0 {
-            let _ = eprint_str(f"chip error: failed to attach EphemeralContainer to {ns}/{pod}")
+            let _ = eprint_str(f"chip error: failed to attach EphemeralContainer to {eff_ns}/{pod}")
             return 1
         }
     }
-    let exec_path = f"/api/v1/namespaces/{ns}/pods/{pod}/exec?container={ec_name}&stdin=true&stdout=true&stderr=true&tty=false&command=/back9-stub&command=--mode&command=chip&command=--stdio"
+    let exec_path = f"/api/v1/namespaces/{eff_ns}/pods/{pod}/exec?container={ec_name}&stdin=true&stdout=true&stderr=true&tty=false&command=/back9-stub&command=--mode&command=chip&command=--stdio"
     var ws = k8s_ws_connect(cfg, exec_path)
     if ws.closed == 1 || ws.handle < 0 {
         let _ = eprint_str(f"chip error: K8s WebSocket /exec upgrade failed for {ns}/{pod}/{ec_name}")
@@ -257,9 +261,9 @@ fn chip_spawn_container_stub(opts: ChipContainerOpts) -> i64
     let cname = opts.container_ref
     let target_arch = mux_container_arch(rt, opts.arch_opt)
     if opts.force_sidecar == 0 {
-        let local_stub = mux_ensure_linux_stub(opts.push_stub_opt, target_arch, "0.2.1")
+        let local_stub = mux_ensure_linux_stub(opts.push_stub_opt, target_arch, "0.2.2")
         if local_stub.len() > 0 {
-            let remote_stub = "/tmp/.back9-stub-0.2.1"
+            let remote_stub = "/tmp/.back9-stub-0.2.2"
             let cp_args = svec_new()
             let _ = svec_push(cp_args, "cp")
             let _ = svec_push(cp_args, local_stub)
@@ -611,7 +615,7 @@ fn chip_run_session(stub_h: i64, opts: ChipRunOpts) -> i64
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("chip", "0.2.1", "Mount a remote Pod, Docker/Podman container, or SSH directory locally over 9P2000.L (back9)")
+    let app = cli_new("chip", "0.2.2", "Mount a remote Pod, Docker/Podman container, or SSH directory locally over 9P2000.L (back9)")
     let _ = cli_opt(app, "remote-root", "r", "Remote directory path to mount (overrides :path suffix on target)", "")
     let _ = cli_path_opt(app, "mount", "m", "Local mountpoint directory (default /tmp/back9-chip-<pid>)", "")
     let _ = cli_flag(app, "ro", "R", "Mount remote directory read-only")
@@ -623,7 +627,7 @@ pub fn main() -> i64
     let _ = cli_opt(app, "arch", "a", "Target Linux arch for auto-fetched back9-stub (x86_64-linux or aarch64-linux)", "")
     let _ = cli_opt(app, "container", "c", "Target Kubernetes container name (auto-detected if empty)", "")
     let _ = cli_env(app, "container", "BACK9_CONTAINER")
-    let _ = cli_opt(app, "image", "i", "Sidecar/EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.1")
+    let _ = cli_opt(app, "image", "i", "Sidecar/EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.2")
     let _ = cli_opt(app, "ephemeral", "e", "Attach to an already-running ephemeral container name", "")
     let _ = cli_path_opt(app, "kubeconfig", "k", "Path to kubeconfig file (defaults to $KUBECONFIG or ~/.kube/config)", "")
     let _ = cli_flag(app, "kubectl", "K", "Use `kubectl exec -i` transport instead of direct TLS WebSocket")
@@ -658,7 +662,7 @@ pub fn main() -> i64
         if str_starts_with(pod_spec, "k8s://") == 1 {
             pod_spec = str_slice(pod_spec, 6, pod_spec.len())
         }
-        var ns = "default"
+        var ns = ""
         var pod = pod_spec
         let slash = str_index_of(pod_spec, "/")
         if slash > 0 {
@@ -736,7 +740,7 @@ pub fn main() -> i64
         if str_starts_with(ssh_target, "ssh://") == 1 {
             ssh_target = str_slice(ssh_target, 6, ssh_target.len())
         }
-        let sh = mux_ssh_spawn_stub(ssh_target, "0.2.1", "chip", remote_stub_opt, push_stub_opt)
+        let sh = mux_ssh_spawn_stub(ssh_target, "0.2.2", "chip", remote_stub_opt, push_stub_opt)
         if sh < 0 {
             let _ = eprint_str(f"chip error: failed to spawn/bootstrap ssh to `{ssh_target}`")
             return 1
@@ -747,7 +751,7 @@ pub fn main() -> i64
     if str_starts_with(pod_spec, "k8s://") == 1 {
         pod_spec = str_slice(pod_spec, 6, pod_spec.len())
     }
-    var ns = "default"
+    var ns = ""
     var pod = pod_spec
     let slash = str_index_of(pod_spec, "/")
     if slash > 0 {
@@ -755,6 +759,9 @@ pub fn main() -> i64
         pod = str_slice(pod_spec, slash + 1, pod_spec.len())
     }
     if use_kubectl == 1 {
+        if ns.len() == 0 {
+            ns = "default"
+        }
         var cname = container
         if existing_ec.len() > 0 {
             cname = existing_ec
@@ -804,7 +811,11 @@ pub fn main() -> i64
     }
     let _ = svec_push(rargs, "--image")
     let _ = svec_push(rargs, image)
-    let _ = svec_push(rargs, f"k8s://{ns}/{pod}")
+    if ns.len() > 0 {
+        let _ = svec_push(rargs, f"k8s://{ns}/{pod}")
+    } else {
+        let _ = svec_push(rargs, f"k8s://{pod}")
+    }
     var rh = -1
     trusted {
         rh = proc_spawn(self_bin, rargs, "", svec_new())

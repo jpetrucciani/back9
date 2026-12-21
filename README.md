@@ -39,7 +39,7 @@ Plan 9 treated filesystems, compute, and `/net` as interchangeable namespaces se
 - **[`fairway`](docs/fairway.md):** Mounts a Kubernetes cluster or namespace as a local Plan 9-style rootless FUSE tree (`namespaces/<ns>/{pods,services,configmaps,secrets}/...`, with automatic base64 decoding for Secrets) or exports it via `--snapshot`.
 - **[`scramble`](docs/scramble.md):** Fans out `ps`, color-tagged `logs -f` (replacing `stern`), and `exec` across every Kubernetes pod matching a label selector (`k8s://<ns>/<selector>`) or matching Docker/Podman containers — with zero `kubectl`.
 
-> **Status (`v0.2.1`):** All seven tools (**`fore`**, **`wedge`**, **`hook`**, **`chip`**, **`slice`**, **`fairway`**, **`scramble`**) plus **`back9-stub`** are live end-to-end in pure `.tek` across Kubernetes (`k8s://`), Docker (`docker://`), Podman (`podman://`), SSH (`ssh://`), and local `--stub` verification.
+> **Status (`v0.2.2`):** All seven tools (**`fore`**, **`wedge`**, **`hook`**, **`chip`**, **`slice`**, **`fairway`**, **`scramble`**) plus **`back9-stub`** are live end-to-end in pure `.tek` across Kubernetes (`k8s://`), Docker (`docker://`), Podman (`podman://`), SSH (`ssh://`), and local `--stub` verification.
 
 ---
 
