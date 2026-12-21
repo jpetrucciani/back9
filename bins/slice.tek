@@ -349,9 +349,9 @@ fn slice_spawn_container_stub(opts: SliceContainerOpts) -> i64
     let cname = opts.container_ref
     let target_arch = mux_container_arch(rt, opts.arch_opt)
     if opts.force_sidecar == 0 {
-        let local_stub = mux_ensure_linux_stub(opts.push_stub_opt, target_arch, "0.2.2")
+        let local_stub = mux_ensure_linux_stub(opts.push_stub_opt, target_arch, "0.2.3")
         if local_stub.len() > 0 {
-            let remote_stub = "/tmp/.back9-stub-0.2.2"
+            let remote_stub = "/tmp/.back9-stub-0.2.3"
             let cp_args = svec_new()
             let _ = svec_push(cp_args, "cp")
             let _ = svec_push(cp_args, local_stub)
@@ -394,7 +394,7 @@ fn slice_spawn_container_stub(opts: SliceContainerOpts) -> i64
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("slice", "0.2.2", "Intercept or mirror inbound traffic from a Pod, Docker/Podman container, or SSH host to localhost (back9)")
+    let app = cli_new("slice", "0.2.3", "Intercept or mirror inbound traffic from a Pod, Docker/Podman container, or SSH host to localhost (back9)")
     let _ = cli_opt(app, "ports", "p", "Port mapping `<remote_port>:<local_port>` or `<bind>:<remote_port>:<local_port>`", "")
     let _ = cli_opt(app, "local-host", "H", "Local destination host for intercepted traffic", "127.0.0.1")
     let _ = cli_opt(app, "fallback", "f", "Remote fallback upstream `<host:port>` for non-matching `--header` or `--mirror` traffic", "")
@@ -407,7 +407,7 @@ pub fn main() -> i64
     let _ = cli_opt(app, "arch", "a", "Target Linux arch for auto-fetched back9-stub (x86_64-linux or aarch64-linux)", "")
     let _ = cli_opt(app, "container", "c", "Target Kubernetes container name (auto-detected if empty)", "")
     let _ = cli_env(app, "container", "BACK9_CONTAINER")
-    let _ = cli_opt(app, "image", "i", "Sidecar/EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.2")
+    let _ = cli_opt(app, "image", "i", "Sidecar/EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.3")
     let _ = cli_opt(app, "ephemeral", "e", "Attach to an already-running ephemeral container name", "")
     let _ = cli_path_opt(app, "kubeconfig", "k", "Path to kubeconfig file (defaults to $KUBECONFIG or ~/.kube/config)", "")
     let _ = cli_flag(app, "kubectl", "K", "Use `kubectl exec -i` transport instead of direct TLS WebSocket")
@@ -493,7 +493,7 @@ pub fn main() -> i64
         if str_starts_with(ssh_target, "ssh://") == 1 {
             ssh_target = str_slice(ssh_target, 6, ssh_target.len())
         }
-        let sh = mux_ssh_spawn_stub(ssh_target, "0.2.2", "slice", remote_stub_opt, push_stub_opt)
+        let sh = mux_ssh_spawn_stub(ssh_target, "0.2.3", "slice", remote_stub_opt, push_stub_opt)
         if sh < 0 {
             let _ = eprint_str(f"slice error: failed to spawn/bootstrap ssh to `{ssh_target}`")
             return 1
@@ -556,14 +556,12 @@ pub fn main() -> i64
     if ec_name.len() == 0 {
         ec_name = k8s_attach_ephemeral_stub(cfg, ns, pod, container, image, "slice")
         if ec_name.len() == 0 {
-            let _ = eprint_str(f"slice error: failed to attach EphemeralContainer to {ns}/{pod}")
             return 1
         }
     }
     let exec_path = f"/api/v1/namespaces/{ns}/pods/{pod}/exec?container={ec_name}&stdin=true&stdout=true&stderr=true&tty=false&command=/back9-stub&command=--mode&command=slice&command=--stdio"
     var ws = k8s_ws_connect(cfg, exec_path)
     if ws.closed == 1 || ws.handle < 0 {
-        let _ = eprint_str(f"slice error: K8s WebSocket /exec upgrade failed for {ns}/{pod}/{ec_name}")
         return 1
     }
     return slice_run_ws_mux(inout ws, ropts)

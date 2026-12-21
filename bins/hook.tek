@@ -475,7 +475,7 @@ pub fn hook_run_local(dns_ip: Str, query: Str, cmd: Str, cmd_args: Str) -> Resul
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("hook", "0.2.2", "Borrow Remote /net for One Command (back9)")
+    let app = cli_new("hook", "0.2.3", "Borrow Remote /net for One Command (back9)")
     let _ = cli_opt(app, "dns", "d", "Isolated nameserver IP for tun0 resolv.conf", "10.200.0.1")
     let _ = cli_env(app, "dns", "BACK9_DNS")
     let _ = cli_opt(app, "query", "q", "Probe DNS/service query for local L3 verification", "A:postgres.prod.svc.cluster.local")
@@ -485,7 +485,7 @@ pub fn main() -> i64
     let _ = cli_opt(app, "remote-stub", "R", "Path to back9-stub on remote SSH target (auto-bootstrapped if empty)", "")
     let _ = cli_path_opt(app, "push-stub", "P", "Upload a local Linux back9-stub over SSH stdin (air-gapped/dev hosts)", "")
     let _ = cli_opt(app, "container", "c", "Target Kubernetes container name for k8s:// targets (auto-detected if empty)", "")
-    let _ = cli_opt(app, "image", "i", "EphemeralContainer image containing /back9-stub for k8s:// targets", "ghcr.io/jpetrucciani/back9-stub:v0.2.2")
+    let _ = cli_opt(app, "image", "i", "EphemeralContainer image containing /back9-stub for k8s:// targets", "ghcr.io/jpetrucciani/back9-stub:v0.2.3")
     let _ = cli_opt(app, "ephemeral", "e", "Attach to an already-running ephemeral container name", "")
     let _ = cli_path_opt(app, "kubeconfig", "k", "Path to kubeconfig file for k8s:// targets", "")
     let _ = cli_flag(app, "local", "l", "Run in local loopback L3 verification mode")
@@ -560,14 +560,12 @@ pub fn main() -> i64
             if ec_name.len() == 0 {
                 ec_name = k8s_attach_ephemeral_stub(cfg, ns, pod, container, image, "hook")
                 if ec_name.len() == 0 {
-                    let _ = eprint_str(f"hook error: failed to attach EphemeralContainer to {ns}/{pod}")
                     return 1
                 }
             }
             let exec_path = f"/api/v1/namespaces/{ns}/pods/{pod}/exec?container={ec_name}&stdin=true&stdout=true&stderr=true&tty=false&command=/back9-stub&command=--mode&command=hook&command=--stdio"
             var ws = k8s_ws_connect(cfg, exec_path)
             if ws.closed == 1 || ws.handle < 0 {
-                let _ = eprint_str(f"hook error: K8s WebSocket /exec upgrade failed for {ns}/{pod}/{ec_name}")
                 return 1
             }
             return hook_run_ws_tun(inout ws, dns_ip, cmd, cmd_args)
@@ -576,7 +574,7 @@ pub fn main() -> i64
         if str_starts_with(ssh_target, "ssh://") == 1 {
             ssh_target = str_slice(ssh_target, 6, ssh_target.len())
         }
-        let sh = mux_ssh_spawn_stub(ssh_target, "0.2.2", "hook", remote_stub_opt, push_stub_opt)
+        let sh = mux_ssh_spawn_stub(ssh_target, "0.2.3", "hook", remote_stub_opt, push_stub_opt)
         if sh < 0 {
             let _ = eprint_str(f"hook error: failed to spawn/bootstrap ssh to `{ssh_target}`")
             return 1

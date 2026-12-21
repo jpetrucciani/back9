@@ -721,7 +721,7 @@ pub fn k8s_http_request(cfg: K8sConfig, method: Str, path: Str, content_type: St
         ct = f"Content-Type: {content_type}\r\n"
     }
     let body_b = bytes_from_str(body)
-    let req = f"{method} {full_path} HTTP/1.1\r\nHost: {cfg.host}:{cfg.port}\r\nUser-Agent: back9/0.2.2\r\nAccept: application/json\r\n{auth}{ct}Content-Length: {bytes_len(body_b)}\r\nConnection: close\r\n\r\n{body}"
+    let req = f"{method} {full_path} HTTP/1.1\r\nHost: {cfg.host}:{cfg.port}\r\nUser-Agent: back9/0.2.3\r\nAccept: application/json\r\n{auth}{ct}Content-Length: {bytes_len(body_b)}\r\nConnection: close\r\n\r\n{body}"
     let req_buf = buf_from_str(req)
     let rx_buf = buf_new(4096)
     var is_tls = 0
@@ -873,7 +873,32 @@ fn net_hash_str(s: Str) -> i64 {
     return h
 }
 
-pub fn k8s_ws_connect(cfg: K8sConfig, path: Str) -> K8sWsConn {
+pub fn k8s_format_status_error(status: i64, body: Str) -> Str {
+    let trimmed = body.trim()
+    let msg = k8s_json_field_str(trimmed, "message")
+    if msg.len() > 0 {
+        if status > 0 {
+            return f"{msg} (HTTP {status})"
+        }
+        return msg
+    }
+    if status == 0 {
+        if trimmed.len() > 0 {
+            return trimmed
+        }
+        return "connection failed"
+    }
+    if trimmed.len() > 0 {
+        var short = trimmed
+        if short.len() > 200 {
+            short = str_slice(short, 0, 200)
+        }
+        return f"HTTP {status}: {short}"
+    }
+    return f"HTTP {status}"
+}
+
+fn k8s_ws_connect_once(cfg: K8sConfig, path: Str, quiet: i64) -> K8sWsConn {
     if cfg.ok == 0 {
         return K8sWsConn { is_tls: 0, handle: -1, fd: -1, rx_buf: -1, closed: 1 }
     }
@@ -888,7 +913,7 @@ pub fn k8s_ws_connect(cfg: K8sConfig, path: Str) -> K8sWsConn {
     if cfg.bearer_token.len() > 0 {
         auth = f"Authorization: Bearer {cfg.bearer_token}\r\n"
     }
-    let req = f"GET {full_path} HTTP/1.1\r\nHost: {cfg.host}:{cfg.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: v4.channel.k8s.io\r\n{auth}\r\n"
+    let req = f"GET {full_path} HTTP/1.1\r\nHost: {cfg.host}:{cfg.port}\r\nOrigin: {cfg.scheme}://{cfg.host}:{cfg.port}\r\nUser-Agent: back9/0.2.3\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: v4.channel.k8s.io\r\n{auth}\r\n"
     var is_tls = 0
     var h = -1
     var fd = -1
@@ -896,6 +921,9 @@ pub fn k8s_ws_connect(cfg: K8sConfig, path: Str) -> K8sWsConn {
         is_tls = 1
         h = tls_connect(cfg.host, cfg.port, cfg.ca_pem, cfg.client_cert_pem, cfg.client_key_pem, 10000)
         if h < 0 {
+            if quiet == 0 {
+                let _ = eprint_str(f"k8s: WebSocket TLS connect failed: {tls_last_error()}")
+            }
             return K8sWsConn { is_tls: 1, handle: -1, fd: -1, rx_buf: -1, closed: 1 }
         }
         let _ = tls_set_timeout(h, 5000)
@@ -903,6 +931,9 @@ pub fn k8s_ws_connect(cfg: K8sConfig, path: Str) -> K8sWsConn {
     } else {
         h = net_tcp_connect(cfg.host, cfg.port, 10000)
         if h < 0 {
+            if quiet == 0 {
+                let _ = eprint_str(f"k8s: WebSocket TCP connect failed ({cfg.host}:{cfg.port})")
+            }
             return K8sWsConn { is_tls: 0, handle: -1, fd: -1, rx_buf: -1, closed: 1 }
         }
         let _ = net_tcp_set_timeout(h, 5000)
@@ -931,13 +962,46 @@ pub fn k8s_ws_connect(cfg: K8sConfig, path: Str) -> K8sWsConn {
         tries = tries + 1
     }
     if hdr_end < 0 {
+        if quiet == 0 {
+            let _ = eprint_str("k8s: WebSocket upgrade closed without HTTP response")
+        }
         let _ = k8s_ws_close(inout conn)
         return conn
     }
     let hdr_str = buf_to_str(rx_buf, 0, hdr_end)
     if hdr_str.contains(" 101 ") == 0 || hdr_str.contains(expected_accept) == 0 {
+        if is_tls == 1 {
+            let _ = tls_set_timeout(h, 250)
+        } else {
+            let _ = net_tcp_set_timeout(h, 250)
+        }
+        var bt = 0
+        while bt < 4 {
+            var r = -1
+            if is_tls == 1 {
+                r = tls_read_buf(h, rx_buf, 4096)
+            } else {
+                r = net_read_buf(h, rx_buf, 4096)
+            }
+            if r <= 0 {
+                break
+            }
+            bt = bt + 1
+        }
+        let raw_all = buf_to_str(rx_buf, 0, buf_len(rx_buf))
         let first_line = str_split_get(hdr_str, "\r\n", 0)
-        let _ = eprint_str(f"k8s error: WebSocket upgrade rejected ({first_line})")
+        let status_code = str_to_i64(str_split_get(first_line, " ", 1), 0)
+        var err_body = ""
+        if raw_all.len() > hdr_end + 4 {
+            err_body = str_slice(raw_all, hdr_end + 4, raw_all.len())
+            if hdr_str.contains("chunked") == 1 || hdr_str.contains("Chunked") == 1 {
+                err_body = net_decode_chunked(err_body)
+            }
+        }
+        if quiet == 0 {
+            let clean = k8s_format_status_error(status_code, err_body)
+            let _ = eprint_str(f"k8s: /exec WebSocket upgrade failed: {clean}")
+        }
         let _ = k8s_ws_close(inout conn)
         return conn
     }
@@ -948,6 +1012,51 @@ pub fn k8s_ws_connect(cfg: K8sConfig, path: Str) -> K8sWsConn {
         let _ = net_tcp_set_timeout(h, 20)
     }
     return conn
+}
+
+pub fn k8s_ws_connect(cfg: K8sConfig, path: Str) -> K8sWsConn
+    needs { SysRaw }
+{
+    var sp = -1
+    var lfd = -1
+    var rfd = -1
+    trusted {
+        sp = fd_socketpair()
+        lfd = fd_pair_left(sp)
+        rfd = fd_pair_right(sp)
+    }
+    var attempt = 0
+    while attempt < 5 {
+        var quiet = 1
+        if attempt == 4 {
+            quiet = 0
+        }
+        let conn = k8s_ws_connect_once(cfg, path, quiet)
+        if conn.closed == 0 && conn.handle >= 0 {
+            trusted {
+                if lfd >= 0 {
+                    let _ = fd_close(lfd)
+                }
+                if rfd >= 0 {
+                    let _ = fd_close(rfd)
+                }
+            }
+            return conn
+        }
+        if attempt < 4 {
+            let _ = sys_poll_fd(lfd, 400)
+        }
+        attempt = attempt + 1
+    }
+    trusted {
+        if lfd >= 0 {
+            let _ = fd_close(lfd)
+        }
+        if rfd >= 0 {
+            let _ = fd_close(rfd)
+        }
+    }
+    return K8sWsConn { is_tls: 0, handle: -1, fd: -1, rx_buf: -1, closed: 1 }
 }
 
 pub fn k8s_ws_send_channel(conn: K8sWsConn, channel: i64, payload: Bytes) -> i64 {
@@ -1175,7 +1284,7 @@ fn k8s_ephemeral_status_state(pod_json: Str, ec_name: Str) -> Str {
 pub fn k8s_detect_first_container(cfg: K8sConfig, ns: Str, pod: Str) -> Str {
     let resp = k8s_http_request(cfg, "GET", f"/api/v1/namespaces/{ns}/pods/{pod}", "", "")
     if resp.status != 200 {
-        let _ = eprint_str(f"k8s error: GET /api/v1/namespaces/{ns}/pods/{pod} -> HTTP {resp.status}: {resp.body}")
+        let _ = eprint_str(f"k8s: {k8s_format_status_error(resp.status, resp.body)}")
         return ""
     }
     return k8s_extract_first_container_name(resp.body)
@@ -1186,14 +1295,19 @@ pub fn k8s_attach_ephemeral_stub(cfg: K8sConfig, ns: Str, pod: Str, target_conta
 {
     var tgt = target_container
     if tgt.len() == 0 {
-        tgt = k8s_detect_first_container(cfg, ns, pod)
+        let pod_resp = k8s_http_request(cfg, "GET", f"/api/v1/namespaces/{ns}/pods/{pod}", "", "")
+        if pod_resp.status != 200 {
+            let _ = eprint_str(f"k8s: {k8s_format_status_error(pod_resp.status, pod_resp.body)}")
+            return ""
+        }
+        tgt = k8s_extract_first_container_name(pod_resp.body)
     }
     let ec_name = f"back9-{mode}-{sys_getpid()}"
     let patch = k8s_build_ephemeral_patch_named(ec_name, tgt, image, mode)
     let path = f"/api/v1/namespaces/{ns}/pods/{pod}/ephemeralcontainers"
     let resp = k8s_http_request(cfg, "PATCH", path, "application/strategic-merge-patch+json", patch)
     if resp.status < 200 || resp.status >= 300 {
-        let _ = eprint_str(f"k8s error: PATCH {path} -> HTTP {resp.status}: {resp.body}")
+        let _ = eprint_str(f"k8s: {k8s_format_status_error(resp.status, resp.body)}")
         return ""
     }
     var sp = -1
@@ -1206,7 +1320,7 @@ pub fn k8s_attach_ephemeral_stub(cfg: K8sConfig, ns: Str, pod: Str, target_conta
     }
     var last_state = ""
     var tries = 0
-    while tries < 100 {
+    while tries < 150 {
         let st = k8s_http_request(cfg, "GET", f"/api/v1/namespaces/{ns}/pods/{pod}", "", "")
         if st.status == 200 {
             let ec_state = k8s_ephemeral_status_state(st.body, ec_name)
@@ -1222,7 +1336,19 @@ pub fn k8s_attach_ephemeral_stub(cfg: K8sConfig, ns: Str, pod: Str, target_conta
                 return ec_name
             }
             if str_starts_with(ec_state, "terminated:") == 1 {
-                let _ = eprint_str(f"k8s error: ephemeral container `{ec_name}` terminated ({ec_state})")
+                let _ = eprint_str(f"k8s: ephemeral container `{ec_name}` exited ({ec_state})")
+                trusted {
+                    if lfd >= 0 {
+                        let _ = fd_close(lfd)
+                    }
+                    if rfd >= 0 {
+                        let _ = fd_close(rfd)
+                    }
+                }
+                return ""
+            }
+            if str_starts_with(ec_state, "waiting:ImagePullBackOff:") == 1 || str_starts_with(ec_state, "waiting:ErrImagePull:") == 1 || str_starts_with(ec_state, "waiting:InvalidImageName:") == 1 || str_starts_with(ec_state, "waiting:CreateContainerConfigError:") == 1 {
+                let _ = eprint_str(f"k8s: ephemeral container `{ec_name}` failed to start ({ec_state})")
                 trusted {
                     if lfd >= 0 {
                         let _ = fd_close(lfd)
@@ -1235,16 +1361,6 @@ pub fn k8s_attach_ephemeral_stub(cfg: K8sConfig, ns: Str, pod: Str, target_conta
             }
             if ec_state.len() > 0 {
                 last_state = ec_state
-            } else if st.body.contains(ec_name) == 1 && st.body.contains("\"ephemeralContainerStatuses\"") == 0 && st.body.contains("\"running\"") == 1 {
-                trusted {
-                    if lfd >= 0 {
-                        let _ = fd_close(lfd)
-                    }
-                    if rfd >= 0 {
-                        let _ = fd_close(rfd)
-                    }
-                }
-                return ec_name
             }
         }
         let _ = sys_poll_fd(lfd, 200)
@@ -1259,10 +1375,11 @@ pub fn k8s_attach_ephemeral_stub(cfg: K8sConfig, ns: Str, pod: Str, target_conta
         }
     }
     if last_state.len() > 0 {
-        let _ = eprint_str(f"k8s error: timed out waiting for `{ec_name}` to start ({last_state})")
+        let _ = eprint_str(f"k8s: timed out waiting for `{ec_name}` ({last_state})")
         return ""
     }
-    return ec_name
+    let _ = eprint_str(f"k8s: timed out waiting for `{ec_name}` to enter running state")
+    return ""
 }
 
 pub fn l3_ip_to_str(ip: i64) -> Str {

@@ -4,6 +4,15 @@ All notable changes to `back9` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-21
+
+### Fixed
+
+- **EphemeralContainer readiness race (`HTTP 500` on `/exec`) and clean Kubernetes API error reporting** (`crates/back9-net/src/lib.tek`, `bins/{fore,wedge,hook,chip,slice,scramble}.tek`):
+  - Removed the premature T=0ms readiness fallback in `k8s_attach_ephemeral_stub` that matched the main container's `running` state before `status.ephemeralContainerStatuses` existed (which caused kubelet `/exec` upgrades to fail with `HTTP 500`), and added fast-fail diagnostics for `ImagePullBackOff`, `ErrImagePull`, `InvalidImageName`, `CreateContainerConfigError`, and `terminated` states.
+  - Added retry with backoff (5 attempts, 400ms interval) plus `Origin` header and full HTTP error-body `.message` extraction in `k8s_ws_connect` to absorb transient kubelet CRI startup races and surface exact API server errors if `/exec` still fails.
+  - Added `k8s_format_status_error` to extract concise `.message` strings from Kubernetes `Status` JSON, aborted immediately on non-200 pod `GET` before issuing a doomed `PATCH`, and eliminated duplicate secondary error lines across `wedge`, `fore`, `hook`, `chip`, and `slice`.
+
 ## [0.2.2] - 2026-12-21
 
 ### Fixed

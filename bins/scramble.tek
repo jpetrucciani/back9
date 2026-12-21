@@ -105,6 +105,7 @@ fn scr_list_k8s_pods(cfg: K8sConfig, ns: Str, selector: Str) -> StrVec {
     }
     let resp = k8s_http_request(cfg, "GET", path, "", "")
     if resp.status < 200 || resp.status >= 300 {
+        let _ = eprint_str(f"k8s: {k8s_format_status_error(resp.status, resp.body)}")
         return svec_new()
     }
     return k8s_json_extract_items(resp.body)
@@ -248,7 +249,7 @@ fn scr_hash_str(s: Str) -> i64 {
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("scramble", "0.2.2", "Selector-wide multi-pod & multi-container fan-out (`ps`, `logs`, `exec`) (back9)")
+    let app = cli_new("scramble", "0.2.3", "Selector-wide multi-pod & multi-container fan-out (`ps`, `logs`, `exec`) (back9)")
     let _ = cli_opt(app, "namespace", "n", "Kubernetes namespace (overrides k8s://<ns>/...)", "")
     let _ = cli_env(app, "namespace", "BACK9_NAMESPACE")
     let _ = cli_opt(app, "selector", "l", "Kubernetes label selector (e.g. `app=api,env=prod`) or Docker name/label filter", "")

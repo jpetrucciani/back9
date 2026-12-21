@@ -650,7 +650,7 @@ fn fw_unmount_fuse(mountpoint: Str, fuse_fd: i64, remove_dir: i64) -> i64
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("fairway", "0.2.2", "Mount a Kubernetes cluster/namespace as a Plan 9-style rootless FUSE tree (back9)")
+    let app = cli_new("fairway", "0.2.3", "Mount a Kubernetes cluster/namespace as a Plan 9-style rootless FUSE tree (back9)")
     let _ = cli_opt(app, "namespace", "n", "Restrict mount to a single namespace (lists all namespaces if empty)", "")
     let _ = cli_env(app, "namespace", "BACK9_NAMESPACE")
     let _ = cli_path_opt(app, "mount", "m", "Local mountpoint directory (default /tmp/back9-fairway-<pid>)", "")
