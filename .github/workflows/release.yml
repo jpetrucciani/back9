@@ -126,7 +126,7 @@ jobs:
             "${STAGE}/share/man/man1" \
             "dist/static/${NIX_SYSTEM}"
 
-          for b in fore wedge hook back9-stub; do
+          for b in fore wedge hook chip slice fairway scramble back9-stub; do
             BIN="${OUT}/bin/${b}"
             cp "${BIN}" "${STAGE}/bin/${b}"
             chmod +x "${STAGE}/bin/${b}"
@@ -204,7 +204,7 @@ jobs:
         run: |
           set -euo pipefail
           for sys in x86_64-linux aarch64-linux aarch64-darwin; do
-            for b in fore wedge hook back9-stub; do
+            for b in fore wedge hook chip slice fairway scramble back9-stub; do
               cp "static/static-${sys}/${b}" "artifacts/${b}-${sys}"
               chmod +x "artifacts/${b}-${sys}"
             done
@@ -215,6 +215,10 @@ jobs:
             fore-x86_64-linux fore-aarch64-linux fore-aarch64-darwin \
             wedge-x86_64-linux wedge-aarch64-linux wedge-aarch64-darwin \
             hook-x86_64-linux hook-aarch64-linux hook-aarch64-darwin \
+            chip-x86_64-linux chip-aarch64-linux chip-aarch64-darwin \
+            slice-x86_64-linux slice-aarch64-linux slice-aarch64-darwin \
+            fairway-x86_64-linux fairway-aarch64-linux fairway-aarch64-darwin \
+            scramble-x86_64-linux scramble-aarch64-linux scramble-aarch64-darwin \
             back9-stub-x86_64-linux back9-stub-aarch64-linux back9-stub-aarch64-darwin \
             | LC_ALL=C sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -248,6 +252,10 @@ jobs:
             artifacts/fore-*
             artifacts/wedge-*
             artifacts/hook-*
+            artifacts/chip-*
+            artifacts/slice-*
+            artifacts/fairway-*
+            artifacts/scramble-*
             artifacts/back9-stub-*
             artifacts/SHA256SUMS.txt
 
@@ -286,7 +294,7 @@ jobs:
           export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
 
           for sys in x86_64-linux aarch64-linux aarch64-darwin; do
-            for b in fore wedge hook back9-stub; do
+            for b in fore wedge hook chip slice fairway scramble back9-stub; do
               bin="static/static-${sys}/${b}"
               sha="static/static-${sys}/${b}.sha256"
               if [[ ! -s "${bin}" || ! -s "${sha}" ]]; then

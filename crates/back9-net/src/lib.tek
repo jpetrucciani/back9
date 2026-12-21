@@ -813,21 +813,29 @@ pub fn k8s_ws_close(inout conn: K8sWsConn) -> i64 {
 }
 
 pub fn k8s_extract_first_container_name(pod_json: Str) -> Str {
-    let idx = str_index_of(pod_json, "\"containers\":[")
-    var search = pod_json
-    if idx >= 0 {
-        search = str_slice(pod_json, idx + 14, pod_json.len())
+    let spec = k8s_json_field_obj(pod_json, "spec")
+    if spec.len() > 0 {
+        let sb = bytes_from_str(spec)
+        let start = k8s_json_skip_ws(sb, 0)
+        let end = k8s_json_find_matching(sb, start, 123, 125)
+        if end > 0 {
+            let arr = k8s_json_find_obj_field(sb, start, end, "containers")
+            if arr >= 0 && arr < end && bytes_get_u8(sb, arr) == 91 {
+                let first = k8s_json_skip_ws(sb, arr + 1)
+                if first < end && bytes_get_u8(sb, first) == 123 {
+                    let fend = k8s_json_find_matching(sb, first, 123, 125)
+                    if fend > first {
+                        let cobj = bytes_to_str(bytes_slice(sb, first, fend + 1))
+                        let nm = k8s_json_field_str(cobj, "name")
+                        if nm.len() > 0 {
+                            return nm
+                        }
+                    }
+                }
+            }
+        }
     }
-    let nidx = str_index_of(search, "\"name\":\"")
-    if nidx < 0 {
-        return ""
-    }
-    let rest = str_slice(search, nidx + 8, search.len())
-    let qidx = str_index_of(rest, "\"")
-    if qidx <= 0 {
-        return ""
-    }
-    return str_slice(rest, 0, qidx)
+    return ""
 }
 
 pub fn k8s_detect_first_container(cfg: K8sConfig, ns: Str, pod: Str) -> Str {
@@ -1289,6 +1297,463 @@ pub fn net_egress_close_all(inout eng: NetEgressEngine) -> i64 {
         eng.scratch_buf = -1
     }
     return 0
+}
+
+fn slice_ascii_lower(s: Str) -> Str {
+    let b = bytes_from_str(s)
+    let n = bytes_len(b)
+    let out = bytes_new()
+    var i = 0
+    while i < n {
+        var c = bytes_get_u8(b, i)
+        if c >= 65 && c <= 90 {
+            c = c + 32
+        }
+        let _ = bytes_push_u8(out, c)
+        i = i + 1
+    }
+    return bytes_to_str(out)
+}
+
+pub fn slice_header_end(buf: Bytes) -> i64 {
+    let n = bytes_len(buf)
+    var i = 0
+    while i + 3 < n {
+        if bytes_get_u8(buf, i) == 13 && bytes_get_u8(buf, i + 1) == 10 && bytes_get_u8(buf, i + 2) == 13 && bytes_get_u8(buf, i + 3) == 10 {
+            return i + 4
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+pub fn slice_match_http_header(raw_req: Bytes, header_spec: Str) -> i64 {
+    let spec = header_spec.trim()
+    if spec.len() == 0 {
+        return 1
+    }
+    var sep = str_index_of(spec, ":")
+    if sep < 0 {
+        sep = str_index_of(spec, "=")
+    }
+    if sep <= 0 {
+        return 0
+    }
+    let want_key = slice_ascii_lower(str_slice(spec, 0, sep).trim())
+    let want_val = str_slice(spec, sep + 1, spec.len()).trim()
+    let end = slice_header_end(raw_req)
+    var hdr_str = ""
+    if end > 0 {
+        hdr_str = bytes_to_str(bytes_slice(raw_req, 0, end))
+    } else {
+        hdr_str = bytes_to_str(raw_req)
+    }
+    let lines = str_split_count(hdr_str, "\n")
+    var i = 1
+    while i < lines {
+        let line = str_split_get(hdr_str, "\n", i).trim()
+        let col = str_index_of(line, ":")
+        if col > 0 {
+            let k = slice_ascii_lower(str_slice(line, 0, col).trim())
+            if k.eq(want_key) == 1 {
+                if want_val.len() == 0 {
+                    return 1
+                }
+                let v = str_slice(line, col + 1, line.len()).trim()
+                if v.eq(want_val) == 1 {
+                    return 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+pub fn slice_parse_host_port_host(addr: Str, default_host: Str) -> Str {
+    let s = addr.trim()
+    let col = str_index_of(s, ":")
+    if col < 0 {
+        return default_host
+    }
+    let h = str_slice(s, 0, col).trim()
+    if h.len() == 0 {
+        return default_host
+    }
+    return h
+}
+
+pub fn slice_parse_host_port_port(addr: Str) -> i64 {
+    let s = addr.trim()
+    let col = str_index_of(s, ":")
+    if col < 0 {
+        return str_to_i64(s, 0)
+    }
+    return str_to_i64(str_slice(s, col + 1, s.len()).trim(), 0)
+}
+
+pub fn k8s_load_config_or_url(kubeconfig_path: Str, api_url: Str) -> K8sConfig {
+    if api_url.len() > 0 {
+        return k8s_parse_server_url(api_url)
+    }
+    return k8s_load_config(kubeconfig_path)
+}
+
+fn k8s_hex_digit(v: i64) -> i64 {
+    let n = v & 15
+    if n < 10 {
+        return 48 + n
+    }
+    return 65 + (n - 10)
+}
+
+pub fn k8s_url_encode(s: Str) -> Str {
+    let b = bytes_from_str(s)
+    let n = bytes_len(b)
+    let out = bytes_new()
+    var i = 0
+    while i < n {
+        let c = bytes_get_u8(b, i)
+        let is_safe = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95 || c == 46 || c == 126
+        if is_safe {
+            let _ = bytes_push_u8(out, c)
+        } else {
+            let _ = bytes_push_u8(out, 37)
+            let _ = bytes_push_u8(out, k8s_hex_digit(c >> 4))
+            let _ = bytes_push_u8(out, k8s_hex_digit(c))
+        }
+        i = i + 1
+    }
+    return bytes_to_str(out)
+}
+
+fn k8s_json_skip_ws(b: Bytes, pos: i64) -> i64 {
+    let n = bytes_len(b)
+    var i = pos
+    while i < n {
+        let c = bytes_get_u8(b, i)
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            break
+        }
+        i = i + 1
+    }
+    return i
+}
+
+fn k8s_json_string_end(b: Bytes, open_quote: i64) -> i64 {
+    let n = bytes_len(b)
+    var i = open_quote + 1
+    while i < n {
+        let c = bytes_get_u8(b, i)
+        if c == 92 {
+            i = i + 2
+            continue
+        }
+        if c == 34 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn k8s_json_find_matching(b: Bytes, start: i64, open_ch: i64, close_ch: i64) -> i64 {
+    let n = bytes_len(b)
+    if start < 0 || start >= n || bytes_get_u8(b, start) != open_ch {
+        return -1
+    }
+    var depth = 0
+    var i = start
+    while i < n {
+        let c = bytes_get_u8(b, i)
+        if c == 34 {
+            let qend = k8s_json_string_end(b, i)
+            if qend < 0 {
+                return -1
+            }
+            i = qend + 1
+            continue
+        }
+        if c == open_ch {
+            depth = depth + 1
+        } else if c == close_ch {
+            depth = depth - 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+pub fn k8s_json_unescape(raw: Str) -> Str {
+    let b = bytes_from_str(raw)
+    let n = bytes_len(b)
+    let out = bytes_new()
+    var i = 0
+    while i < n {
+        let c = bytes_get_u8(b, i)
+        if c == 92 && i + 1 < n {
+            let nx = bytes_get_u8(b, i + 1)
+            if nx == 110 {
+                let _ = bytes_push_u8(out, 10)
+            } else if nx == 114 {
+                let _ = bytes_push_u8(out, 13)
+            } else if nx == 116 {
+                let _ = bytes_push_u8(out, 9)
+            } else if nx == 34 {
+                let _ = bytes_push_u8(out, 34)
+            } else if nx == 92 {
+                let _ = bytes_push_u8(out, 92)
+            } else if nx == 47 {
+                let _ = bytes_push_u8(out, 47)
+            } else {
+                let _ = bytes_push_u8(out, nx)
+            }
+            i = i + 2
+        } else {
+            let _ = bytes_push_u8(out, c)
+            i = i + 1
+        }
+    }
+    return bytes_to_str(out)
+}
+
+fn k8s_json_find_obj_field(b: Bytes, obj_start: i64, obj_end: i64, want_key: Str) -> i64 {
+    var i = k8s_json_skip_ws(b, obj_start + 1)
+    while i < obj_end {
+        if bytes_get_u8(b, i) != 34 {
+            break
+        }
+        let qend = k8s_json_string_end(b, i)
+        if qend < 0 || qend >= obj_end {
+            break
+        }
+        let key = k8s_json_unescape(bytes_to_str(bytes_slice(b, i + 1, qend)))
+        var vpos = k8s_json_skip_ws(b, qend + 1)
+        if vpos >= obj_end || bytes_get_u8(b, vpos) != 58 {
+            break
+        }
+        vpos = k8s_json_skip_ws(b, vpos + 1)
+        if key.eq(want_key) == 1 {
+            return vpos
+        }
+        let vc = bytes_get_u8(b, vpos)
+        var vend = vpos
+        if vc == 34 {
+            vend = k8s_json_string_end(b, vpos)
+        } else if vc == 123 {
+            vend = k8s_json_find_matching(b, vpos, 123, 125)
+        } else if vc == 91 {
+            vend = k8s_json_find_matching(b, vpos, 91, 93)
+        } else {
+            while vend < obj_end {
+                let tc = bytes_get_u8(b, vend)
+                if tc == 44 || tc == 125 {
+                    vend = vend - 1
+                    break
+                }
+                vend = vend + 1
+            }
+        }
+        if vend < 0 {
+            break
+        }
+        i = k8s_json_skip_ws(b, vend + 1)
+        if i < obj_end && bytes_get_u8(b, i) == 44 {
+            i = k8s_json_skip_ws(b, i + 1)
+        } else {
+            break
+        }
+    }
+    return -1
+}
+
+pub fn k8s_json_field_str(json: Str, key: Str) -> Str {
+    let b = bytes_from_str(json)
+    let start = k8s_json_skip_ws(b, 0)
+    let end = k8s_json_find_matching(b, start, 123, 125)
+    if end < 0 {
+        return ""
+    }
+    let vpos = k8s_json_find_obj_field(b, start, end, key)
+    if vpos < 0 || vpos >= end || bytes_get_u8(b, vpos) != 34 {
+        return ""
+    }
+    let qend = k8s_json_string_end(b, vpos)
+    if qend < 0 {
+        return ""
+    }
+    return k8s_json_unescape(bytes_to_str(bytes_slice(b, vpos + 1, qend)))
+}
+
+pub fn k8s_json_field_obj(json: Str, key: Str) -> Str {
+    let b = bytes_from_str(json)
+    let start = k8s_json_skip_ws(b, 0)
+    let end = k8s_json_find_matching(b, start, 123, 125)
+    if end < 0 {
+        return ""
+    }
+    let vpos = k8s_json_find_obj_field(b, start, end, key)
+    if vpos < 0 || vpos >= end || bytes_get_u8(b, vpos) != 123 {
+        return ""
+    }
+    let oend = k8s_json_find_matching(b, vpos, 123, 125)
+    if oend < 0 {
+        return ""
+    }
+    return bytes_to_str(bytes_slice(b, vpos, oend + 1))
+}
+
+pub fn k8s_json_extract_items(list_json: Str) -> StrVec {
+    let out = svec_new()
+    let b = bytes_from_str(list_json)
+    let start = k8s_json_skip_ws(b, 0)
+    let end = k8s_json_find_matching(b, start, 123, 125)
+    if end < 0 {
+        return out
+    }
+    let arr_start = k8s_json_find_obj_field(b, start, end, "items")
+    if arr_start < 0 || arr_start >= end || bytes_get_u8(b, arr_start) != 91 {
+        return out
+    }
+    let arr_end = k8s_json_find_matching(b, arr_start, 91, 93)
+    if arr_end < 0 {
+        return out
+    }
+    var i = k8s_json_skip_ws(b, arr_start + 1)
+    while i < arr_end {
+        if bytes_get_u8(b, i) != 123 {
+            break
+        }
+        let oend = k8s_json_find_matching(b, i, 123, 125)
+        if oend < 0 || oend >= arr_end {
+            break
+        }
+        let _ = svec_push(out, bytes_to_str(bytes_slice(b, i, oend + 1)))
+        i = k8s_json_skip_ws(b, oend + 1)
+        if i < arr_end && bytes_get_u8(b, i) == 44 {
+            i = k8s_json_skip_ws(b, i + 1)
+        } else {
+            break
+        }
+    }
+    return out
+}
+
+pub fn k8s_json_extract_metadata_name(item_json: Str) -> Str {
+    let meta = k8s_json_field_obj(item_json, "metadata")
+    if meta.len() == 0 {
+        return ""
+    }
+    return k8s_json_field_str(meta, "name")
+}
+
+pub fn k8s_json_extract_data_keys(item_json: Str) -> StrVec {
+    let out = svec_new()
+    let data_obj = k8s_json_field_obj(item_json, "data")
+    if data_obj.len() == 0 {
+        return out
+    }
+    let b = bytes_from_str(data_obj)
+    let start = k8s_json_skip_ws(b, 0)
+    let end = k8s_json_find_matching(b, start, 123, 125)
+    if end < 0 {
+        return out
+    }
+    var i = k8s_json_skip_ws(b, start + 1)
+    while i < end {
+        if bytes_get_u8(b, i) != 34 {
+            break
+        }
+        let qend = k8s_json_string_end(b, i)
+        if qend < 0 || qend >= end {
+            break
+        }
+        let k = k8s_json_unescape(bytes_to_str(bytes_slice(b, i + 1, qend)))
+        if k.len() > 0 {
+            let _ = svec_push(out, k)
+        }
+        var vpos = k8s_json_skip_ws(b, qend + 1)
+        if vpos >= end || bytes_get_u8(b, vpos) != 58 {
+            break
+        }
+        vpos = k8s_json_skip_ws(b, vpos + 1)
+        let vc = bytes_get_u8(b, vpos)
+        var vend = vpos
+        if vc == 34 {
+            vend = k8s_json_string_end(b, vpos)
+        } else if vc == 123 {
+            vend = k8s_json_find_matching(b, vpos, 123, 125)
+        } else if vc == 91 {
+            vend = k8s_json_find_matching(b, vpos, 91, 93)
+        } else {
+            while vend < end {
+                let tc = bytes_get_u8(b, vend)
+                if tc == 44 || tc == 125 {
+                    vend = vend - 1
+                    break
+                }
+                vend = vend + 1
+            }
+        }
+        if vend < 0 {
+            break
+        }
+        i = k8s_json_skip_ws(b, vend + 1)
+        if i < end && bytes_get_u8(b, i) == 44 {
+            i = k8s_json_skip_ws(b, i + 1)
+        } else {
+            break
+        }
+    }
+    return out
+}
+
+pub fn k8s_json_extract_data_val(item_json: Str, key: Str) -> Str {
+    let data_obj = k8s_json_field_obj(item_json, "data")
+    if data_obj.len() == 0 {
+        return ""
+    }
+    return k8s_json_field_str(data_obj, key)
+}
+
+pub fn k8s_json_pod_summary(item_json: Str) -> Str {
+    let name = k8s_json_extract_metadata_name(item_json)
+    let spec = k8s_json_field_obj(item_json, "spec")
+    let status = k8s_json_field_obj(item_json, "status")
+    var phase = k8s_json_field_str(status, "phase")
+    if phase.len() == 0 {
+        phase = "Unknown"
+    }
+    var pod_ip = k8s_json_field_str(status, "podIP")
+    if pod_ip.len() == 0 {
+        pod_ip = "-"
+    }
+    var node = k8s_json_field_str(spec, "nodeName")
+    if node.len() == 0 {
+        node = "-"
+    }
+    var cname = k8s_extract_first_container_name(item_json)
+    if cname.len() == 0 {
+        cname = "-"
+    }
+    return f"{name}\t{phase}\t{pod_ip}\t{node}\t{cname}"
+}
+
+pub fn k8s_json_service_summary(item_json: Str) -> Str {
+    let name = k8s_json_extract_metadata_name(item_json)
+    let spec = k8s_json_field_obj(item_json, "spec")
+    var stype = k8s_json_field_str(spec, "type")
+    if stype.len() == 0 {
+        stype = "ClusterIP"
+    }
+    var cip = k8s_json_field_str(spec, "clusterIP")
+    if cip.len() == 0 {
+        cip = "-"
+    }
+    return f"name: {name}\ntype: {stype}\nclusterIP: {cip}\n"
 }
 
 test "back9_net_l3_udp_ws_and_k8s_patch" {

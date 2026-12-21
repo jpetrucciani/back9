@@ -1,13 +1,15 @@
-//! fore — Remote Compute, Local Filesystem (`fore [--local | <target>] [--mount <dir>] -- <cmd...>`).
+//! fore — Remote Compute, Local Filesystem (`fore <target> [--mount <dir>] -- <cmd...>`).
 //!
 //! Serves `--mount` (default `$PWD`) over pure-Tektite writable `9P2000.L` multiplexed with
 //! `Stdio` and prioritized Stream 0 control frames (`Resize`, `Signal`, `ExitCode`) over a live
-//! `back9-stub --mode fore --stdio` pipe (local `--stub` or remote `ssh -T <target>`).
+//! `back9-stub --mode fore --stdio` transport: SSH (`[ssh://]user@host`), Kubernetes pods
+//! (`k8s://<ns>/<pod>`), Docker/Podman containers (`docker://<c>`, `podman://<c>`), or `--stub`.
 import std::bytes
 import std::fs
 import std::sys_raw
 import back9_mux
 import back9_9p
+import back9_net
 
 fn fore_collect_passthrough_argv() -> StrVec {
     let out = svec_new()
@@ -217,19 +219,234 @@ fn fore_run_mux_session(proc_h: i64, mount_dir: Str, cmd: Str, args_svec: StrVec
     return 1
 }
 
+fn fore_run_ws_mux(inout ws: K8sWsConn, mount_dir: Str, cmd: Str, args_svec: StrVec, use_pty: i64) -> i64
+    needs { SysRaw }
+{
+    let _ = sys_install_signals()
+    var rows = 24
+    var cols = 80
+    if use_pty == 1 {
+        let tr = sys_tty_rows()
+        let tc = sys_tty_cols()
+        if tr > 0 {
+            rows = tr
+        }
+        if tc > 0 {
+            cols = tc
+        }
+    }
+    let exec_req = mux_ctl_encode_exec_req(use_pty, rows, cols, cmd, args_svec)
+    let init_frame = mux_wire_encode(0, mux_kind_control(), 0, exec_req)
+    if k8s_ws_send_channel(ws, 0, init_frame) < 0 {
+        let _ = eprint_str("fore error: failed to send ExecReq over K8s WebSocket")
+        return 1
+    }
+    let srv = ninep_server_new(mount_dir, 0, "")
+    var raw_tty = 0
+    if use_pty == 1 && io_isatty(0) == 1 {
+        trusted {
+            if tty_enter_raw(0) == 0 {
+                raw_tty = 1
+            }
+        }
+    }
+    var stdin_open = 0
+    if use_pty == 1 || io_isatty(0) == 0 {
+        stdin_open = 1
+        trusted {
+            let _ = fd_set_nonblocking(0, 1)
+        }
+    }
+    var mux_rx = bytes_new()
+    var remote_exit = -1
+    var exec_acked = 0
+    var done = 0
+    while done == 0 && ws.closed == 0 {
+        let sig = sys_poll_signal()
+        if sig == 28 && use_pty == 1 {
+            let nr = sys_tty_rows()
+            let nc = sys_tty_cols()
+            let f = mux_wire_encode(0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_resize(), nr, nc))
+            let _ = k8s_ws_send_channel(ws, 0, f)
+        } else if sig == 2 || sig == 15 {
+            let f = mux_wire_encode(0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_signal(), sig, 0))
+            let _ = k8s_ws_send_channel(ws, 0, f)
+        }
+        let msg = k8s_ws_poll_recv(inout ws, 5)
+        let mn = bytes_len(msg)
+        if mn > 1 {
+            let ch = bytes_get_u8(msg, 0)
+            let body = bytes_slice(msg, 1, mn)
+            if ch == 2 || ch == 3 {
+                trusted {
+                    let _ = fd_write_all(2, body)
+                }
+            } else if ch == 1 {
+                let _ = bytes_push_bytes(mux_rx, body)
+            }
+        }
+        var consumed = 0
+        let rlen = bytes_len(mux_rx)
+        while consumed + 10 <= rlen {
+            let plen = bytes_read_u32_le(mux_rx, consumed)
+            if consumed + 10 + plen > rlen {
+                break
+            }
+            let raw = bytes_slice(mux_rx, consumed, consumed + 10 + plen)
+            consumed = consumed + 10 + plen
+            let fkind = mux_frame_kind(raw)
+            let fsid = mux_frame_stream_id(raw)
+            let fflags = mux_frame_flags(raw)
+            let fpayload = mux_frame_payload(raw)
+            if fkind == mux_kind_ninep() {
+                let resp = ninep_handle_frame(srv, fpayload)
+                let wf = mux_wire_encode(fsid, mux_kind_ninep(), 0, resp)
+                let _ = k8s_ws_send_channel(ws, 0, wf)
+            } else if fkind == mux_kind_stdio() {
+                if bytes_len(fpayload) > 0 {
+                    var target_fd = 1
+                    if fflags & mux_flag_stderr() != 0 {
+                        target_fd = 2
+                    }
+                    trusted {
+                        let _ = fd_write_all(target_fd, fpayload)
+                    }
+                }
+            } else if fkind == mux_kind_control() {
+                let op = mux_ctl_op(fpayload)
+                if op == mux_op_exec_ack() {
+                    exec_acked = 1
+                } else if op == mux_op_exit() {
+                    remote_exit = mux_ctl_arg0(fpayload)
+                    done = 1
+                }
+            }
+        }
+        if consumed > 0 {
+            if consumed >= rlen {
+                mux_rx = bytes_new()
+            } else {
+                mux_rx = bytes_slice(mux_rx, consumed, rlen)
+            }
+        }
+        if done == 0 && exec_acked == 1 && stdin_open == 1 {
+            var in_chunk = bytes_new()
+            trusted {
+                in_chunk = fd_read(0, 16384)
+            }
+            if bytes_len(in_chunk) > 0 {
+                let wf = mux_wire_encode(2, mux_kind_stdio(), 0, in_chunk)
+                let _ = k8s_ws_send_channel(ws, 0, wf)
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    stdin_open = 0
+                    let wf = mux_wire_encode(2, mux_kind_stdio(), mux_flag_eof(), bytes_new())
+                    let _ = k8s_ws_send_channel(ws, 0, wf)
+                }
+            }
+        }
+    }
+    if raw_tty == 1 {
+        trusted {
+            let _ = tty_restore(0)
+        }
+    }
+    let _ = k8s_ws_close(inout ws)
+    if remote_exit >= 0 {
+        return remote_exit
+    }
+    return 1
+}
+
+struct ForeContainerOpts {
+    runtime_bin: Str,
+    container_ref: Str,
+    image: Str,
+    push_stub_opt: Str,
+    arch_opt: Str,
+    force_sidecar: i64,
+    force_tier3: i64,
+}
+
+fn fore_spawn_container_stub(opts: ForeContainerOpts) -> i64
+    needs { SysRaw }
+{
+    let rt = opts.runtime_bin
+    let cname = opts.container_ref
+    let target_arch = mux_container_arch(rt, opts.arch_opt)
+    if opts.force_sidecar == 0 {
+        let local_stub = mux_ensure_linux_stub(opts.push_stub_opt, target_arch, "0.2.1")
+        if local_stub.len() > 0 {
+            let remote_stub = "/tmp/.back9-stub-0.2.1"
+            let cp_args = svec_new()
+            let _ = svec_push(cp_args, "cp")
+            let _ = svec_push(cp_args, local_stub)
+            let _ = svec_push(cp_args, f"{cname}:{remote_stub}")
+            if mux_run_quiet(rt, cp_args) == 0 {
+                let ex_args = svec_new()
+                let _ = svec_push(ex_args, "exec")
+                let _ = svec_push(ex_args, "-i")
+                let _ = svec_push(ex_args, cname)
+                let _ = svec_push(ex_args, remote_stub)
+                let _ = svec_push(ex_args, "--mode")
+                let _ = svec_push(ex_args, "fore")
+                let _ = svec_push(ex_args, "--stdio")
+                if opts.force_tier3 == 1 {
+                    let _ = svec_push(ex_args, "--tier3")
+                }
+                var eh = -1
+                trusted {
+                    eh = proc_spawn(rt, ex_args, "", svec_new())
+                }
+                if eh >= 0 {
+                    return eh
+                }
+            }
+        }
+    }
+    let run_args = svec_new()
+    let _ = svec_push(run_args, "run")
+    let _ = svec_push(run_args, "--rm")
+    let _ = svec_push(run_args, "-i")
+    let _ = svec_push(run_args, f"--pid=container:{cname}")
+    let _ = svec_push(run_args, f"--network=container:{cname}")
+    let _ = svec_push(run_args, opts.image)
+    let _ = svec_push(run_args, "--mode")
+    let _ = svec_push(run_args, "fore")
+    let _ = svec_push(run_args, "--stdio")
+    if opts.force_tier3 == 1 {
+        let _ = svec_push(run_args, "--tier3")
+    }
+    var rh = -1
+    trusted {
+        rh = proc_spawn(rt, run_args, "", svec_new())
+    }
+    return rh
+}
+
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("fore", "0.2.0", "Remote Compute, Local Filesystem (back9)")
+    let app = cli_new("fore", "0.2.1", "Remote Compute, Local Filesystem across SSH, K8s pods, and Docker/Podman (back9)")
     let _ = cli_path_opt(app, "mount", "m", "Local directory exposed over 9P2000.L", cwd_str())
     let _ = cli_env(app, "mount", "BACK9_MOUNT")
     let _ = cli_path_opt(app, "stub", "s", "Path to local back9-stub binary for live stdio mux", "")
     let _ = cli_env(app, "stub", "BACK9_STUB")
     let _ = cli_opt(app, "remote-stub", "R", "Path to back9-stub on remote SSH target (auto-bootstrapped if empty)", "")
-    let _ = cli_path_opt(app, "push-stub", "P", "Upload a local Linux back9-stub over SSH stdin (air-gapped/dev hosts)", "")
+    let _ = cli_path_opt(app, "push-stub", "P", "Upload/inject a local Linux back9-stub over SSH or docker/podman cp", "")
+    let _ = cli_opt(app, "arch", "a", "Target Linux arch for auto-fetched back9-stub (x86_64-linux or aarch64-linux)", "")
+    let _ = cli_opt(app, "container", "c", "Target Kubernetes container name (auto-detected if empty)", "")
+    let _ = cli_env(app, "container", "BACK9_CONTAINER")
+    let _ = cli_opt(app, "image", "i", "Sidecar/EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.1")
+    let _ = cli_opt(app, "ephemeral", "e", "Attach to an already-running ephemeral container name", "")
+    let _ = cli_path_opt(app, "kubeconfig", "k", "Path to kubeconfig file (defaults to $KUBECONFIG or ~/.kube/config)", "")
+    let _ = cli_flag(app, "kubectl", "K", "Use `kubectl exec -i` transport instead of direct TLS WebSocket")
+    let _ = cli_flag(app, "sidecar", "D", "Force sidecar container (`docker/podman run --pid=container:... --network=...`)")
+    let _ = cli_flag(app, "tier3", "3", "Force Tier-3 zero-privilege 9P materialization on stub")
     let _ = cli_flag(app, "tty", "t", "Allocate a remote PTY for interactive commands")
     let _ = cli_flag(app, "local", "l", "Run in local loopback verification mode")
-    let _ = cli_pos(app, "target", "SSH target (e.g. user@build-box)", 0)
+    let _ = cli_pos(app, "target", "Target ([ssh://]user@host, k8s://<ns>/<pod>, docker://<c>, or podman://<c>)", 0)
     let _ = cli_allow_passthrough(app, "Command and arguments to execute remotely after `--`")
     let m = cli_parse(app)
     if cli_handled(m) != 0 {
@@ -239,6 +456,14 @@ pub fn main() -> i64
     let stub_path = cli_get(m, "stub")
     let remote_stub_opt = cli_get(m, "remote-stub")
     let push_stub_opt = cli_get(m, "push-stub")
+    let arch_opt = cli_get(m, "arch")
+    let container = cli_get(m, "container")
+    let image = cli_get(m, "image")
+    let existing_ec = cli_get(m, "ephemeral")
+    let kubeconfig_path = cli_get(m, "kubeconfig")
+    let use_kubectl = cli_has(m, "kubectl")
+    let force_sidecar = cli_has(m, "sidecar")
+    let force_tier3 = cli_has(m, "tier3")
     let force_tty = cli_has(m, "tty")
     let target = cli_get(m, "target")
     let local_mode = cli_has(m, "local")
@@ -270,6 +495,9 @@ pub fn main() -> i64
         let _ = svec_push(sargs, "--mode")
         let _ = svec_push(sargs, "fore")
         let _ = svec_push(sargs, "--stdio")
+        if force_tier3 == 1 {
+            let _ = svec_push(sargs, "--tier3")
+        }
         var sh = -1
         trusted {
             sh = proc_spawn(stub_path, sargs, "", svec_new())
@@ -281,12 +509,100 @@ pub fn main() -> i64
         return fore_run_mux_session(sh, mount_dir, cmd, cmd_args_svec, use_pty)
     }
     if local_mode == 0 && target.len() > 0 && cmd.len() > 0 {
-        let h = mux_ssh_spawn_stub(target, "0.2.0", "fore", remote_stub_opt, push_stub_opt)
-        if h < 0 {
-            let _ = eprint_str(f"fore error: failed to spawn/bootstrap ssh to `{target}`")
+        let scheme = mux_target_scheme(target)
+        if scheme.eq("docker") == 1 || scheme.eq("podman") == 1 {
+            let cref = str_slice(target, 9, target.len())
+            if cref.len() == 0 {
+                let _ = eprint_str(f"fore error: missing container name in `{target}`")
+                return 1
+            }
+            let copts = ForeContainerOpts { runtime_bin: scheme, container_ref: cref, image: image, push_stub_opt: push_stub_opt, arch_opt: arch_opt, force_sidecar: force_sidecar, force_tier3: force_tier3 }
+            let ch = fore_spawn_container_stub(copts)
+            if ch < 0 {
+                let _ = eprint_str(f"fore error: failed to launch `{scheme}` stub for `{cref}`")
+                return 1
+            }
+            return fore_run_mux_session(ch, mount_dir, cmd, cmd_args_svec, use_pty)
+        }
+        if scheme.eq("ssh") == 1 {
+            var ssh_target = target
+            if str_starts_with(ssh_target, "ssh://") == 1 {
+                ssh_target = str_slice(ssh_target, 6, ssh_target.len())
+            }
+            let h = mux_ssh_spawn_stub(ssh_target, "0.2.1", "fore", remote_stub_opt, push_stub_opt)
+            if h < 0 {
+                let _ = eprint_str(f"fore error: failed to spawn/bootstrap ssh to `{ssh_target}`")
+                return 1
+            }
+            return fore_run_mux_session(h, mount_dir, cmd, cmd_args_svec, use_pty)
+        }
+        var pod_spec = target
+        if str_starts_with(pod_spec, "k8s://") == 1 {
+            pod_spec = str_slice(pod_spec, 6, pod_spec.len())
+        }
+        var ns = "default"
+        var pod = pod_spec
+        let slash = str_index_of(pod_spec, "/")
+        if slash > 0 {
+            ns = str_slice(pod_spec, 0, slash)
+            pod = str_slice(pod_spec, slash + 1, pod_spec.len())
+        }
+        if use_kubectl == 1 {
+            var cname = container
+            if existing_ec.len() > 0 {
+                cname = existing_ec
+            }
+            let kargs = svec_new()
+            let _ = svec_push(kargs, "exec")
+            let _ = svec_push(kargs, "-i")
+            let _ = svec_push(kargs, "-n")
+            let _ = svec_push(kargs, ns)
+            let _ = svec_push(kargs, pod)
+            if cname.len() > 0 {
+                let _ = svec_push(kargs, "-c")
+                let _ = svec_push(kargs, cname)
+            }
+            let _ = svec_push(kargs, "--")
+            let _ = svec_push(kargs, "/back9-stub")
+            let _ = svec_push(kargs, "--mode")
+            let _ = svec_push(kargs, "fore")
+            let _ = svec_push(kargs, "--stdio")
+            if force_tier3 == 1 {
+                let _ = svec_push(kargs, "--tier3")
+            }
+            var kh = -1
+            trusted {
+                kh = proc_spawn("kubectl", kargs, "", svec_new())
+            }
+            if kh < 0 {
+                let _ = eprint_str("fore error: failed to spawn `kubectl exec`")
+                return 1
+            }
+            return fore_run_mux_session(kh, mount_dir, cmd, cmd_args_svec, use_pty)
+        }
+        let cfg = k8s_load_config(kubeconfig_path)
+        if cfg.ok == 0 {
+            let _ = eprint_str("fore error: unable to load kubeconfig (set --kubeconfig or $KUBECONFIG)")
             return 1
         }
-        return fore_run_mux_session(h, mount_dir, cmd, cmd_args_svec, use_pty)
+        var ec_name = existing_ec
+        if ec_name.len() == 0 {
+            ec_name = k8s_attach_ephemeral_stub(cfg, ns, pod, container, image, "fore")
+            if ec_name.len() == 0 {
+                let _ = eprint_str(f"fore error: failed to attach EphemeralContainer to {ns}/{pod}")
+                return 1
+            }
+        }
+        var exec_path = f"/api/v1/namespaces/{ns}/pods/{pod}/exec?container={ec_name}&stdin=true&stdout=true&stderr=true&tty=false&command=/back9-stub&command=--mode&command=fore&command=--stdio"
+        if force_tier3 == 1 {
+            exec_path = f"{exec_path}&command=--tier3"
+        }
+        var ws = k8s_ws_connect(cfg, exec_path)
+        if ws.closed == 1 || ws.handle < 0 {
+            let _ = eprint_str(f"fore error: K8s WebSocket /exec upgrade failed for {ns}/{pod}/{ec_name}")
+            return 1
+        }
+        return fore_run_ws_mux(inout ws, mount_dir, cmd, cmd_args_svec, use_pty)
     }
     let legacy_args = cli_passthrough_args(m)
     let res = fore_run_local(mount_dir, cmd, legacy_args)

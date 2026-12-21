@@ -1,7 +1,9 @@
-//! wedge — Hot-Inject `/nix/store` & `tekbox` into Kubernetes Pods or bare Linux SSH hosts.
+//! wedge — Hot-Inject `/nix/store` & `tekbox` into Kubernetes pods, Docker/Podman containers, or SSH hosts.
 //!
 //! Usage:
 //!   wedge k8s://<ns>/<pod> [-p <pkg,...>] [-N <nix-expr-or-file>] [--no-tekbox] [-- <cmd...>]
+//!   wedge docker://<container> [-p <pkg,...>] [-N <nix-expr-or-file>] [--sidecar] [-- <cmd...>]
+//!   wedge podman://<container> [-p <pkg,...>] [-N <nix-expr-or-file>] [--sidecar] [-- <cmd...>]
 //!   wedge [ssh://]<user@host> [-p <pkg,...>] [-N <nix-expr-or-file>] [--no-tekbox] [-- <cmd...>]
 //!   wedge --stub <back9-stub> [-p <pkg,...>] [-N <nix-expr-or-file>] [--tier3] [-- <cmd...>]
 //!   wedge --local [--store <dir>] [--closure <spec>] [--container <c>] -- <cmd...>
@@ -266,6 +268,188 @@ fn wedge_resolve_all_closures(store_dir: Str, pkg_spec: Str, closure_spec: Str, 
         }
     }
     return csv
+}
+
+fn wedge_target_scheme(target: Str) -> Str {
+    if str_starts_with(target, "docker://") == 1 {
+        return "docker"
+    }
+    if str_starts_with(target, "podman://") == 1 {
+        return "podman"
+    }
+    if str_starts_with(target, "k8s://") == 1 {
+        return "k8s"
+    }
+    if str_starts_with(target, "ssh://") == 1 {
+        return "ssh"
+    }
+    if target.contains("@") == 0 && str_index_of(target, "/") > 0 {
+        return "k8s"
+    }
+    return "ssh"
+}
+
+fn wedge_container_arch(runtime_bin: Str, arch_opt: Str) -> Str
+    needs { SysRaw }
+{
+    if arch_opt.len() > 0 {
+        return arch_opt
+    }
+    let args = svec_new()
+    let _ = svec_push(args, "info")
+    let _ = svec_push(args, "--format")
+    let _ = svec_push(args, "{{.Architecture}}")
+    let raw = wedge_run_capture(runtime_bin, args)
+    if raw.eq("aarch64") == 1 || raw.eq("arm64") == 1 {
+        return "aarch64-linux"
+    }
+    if raw.eq("x86_64") == 1 || raw.eq("amd64") == 1 {
+        return "x86_64-linux"
+    }
+    return wedge_default_target_arch()
+}
+
+fn wedge_ensure_linux_stub(explicit_bin: Str, target_arch: Str, version: Str) -> Str
+    needs { SysRaw }
+{
+    if explicit_bin.len() > 0 && fs_lstat_mode(explicit_bin) >= 0 {
+        return explicit_bin
+    }
+    let sargs = svec_new()
+    let _ = svec_push(sargs, "-s")
+    let host_os = wedge_run_capture("uname", sargs)
+    if host_os.eq("Linux") == 1 && wedge_default_target_arch().eq(target_arch) == 1 {
+        let local_stub = wedge_find_in_path("back9-stub")
+        if local_stub.len() > 0 {
+            let real = fs_realpath(local_stub)
+            if real.len() > 0 && fs_lstat_mode(real) >= 0 {
+                return real
+            }
+            return local_stub
+        }
+    }
+    let home = env_get("HOME")
+    if home.len() == 0 {
+        return ""
+    }
+    let cache_dir = f"{home}/.cache/back9"
+    let cache_bin = f"{cache_dir}/back9-stub-{version}-{target_arch}"
+    if fs_lstat_mode(cache_bin) >= 0 {
+        return cache_bin
+    }
+    let _ = fs_mkdir_all(cache_dir)
+    let sh_args = svec_new()
+    let _ = svec_push(sh_args, "-c")
+    let url = f"https://static.g7c.us/back9/{version}/bin/{target_arch}"
+    let dl_script = f"set -eu; t=\"{cache_bin}.tmp.$$\"; h=\"{cache_bin}.sha.$$\"; trap 'rm -f \"$t\" \"$h\"' EXIT; curl -fsSL \"{url}/back9-stub\" -o \"$t\"; curl -fsSL \"{url}/back9-stub.sha256\" -o \"$h\"; want=$(awk '{{print $1}}' \"$h\"); if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum \"$t\" | awk '{{print $1}}'); else got=$(shasum -a 256 \"$t\" | awk '{{print $1}}'); fi; [ -n \"$want\" ] && [ \"$want\" = \"$got\" ]; chmod +x \"$t\"; mv \"$t\" \"{cache_bin}\"; rm -f \"$h\"; trap - EXIT"
+    let _ = svec_push(sh_args, dl_script)
+    var dh = -1
+    trusted {
+        dh = proc_spawn("/bin/sh", sh_args, "", svec_new())
+    }
+    if dh >= 0 {
+        let rc = proc_wait(dh)
+        if rc == 0 && fs_lstat_mode(cache_bin) >= 0 {
+            return cache_bin
+        }
+    }
+    return ""
+}
+
+fn wedge_run_quiet(bin: Str, args: StrVec) -> i64
+    needs { SysRaw }
+{
+    var h = -1
+    trusted {
+        h = proc_spawn(bin, args, "", svec_new())
+    }
+    if h < 0 {
+        return -1
+    }
+    trusted {
+        let _ = proc_close_stdin(h)
+        let ofd = proc_stdout_fd(h)
+        let efd = proc_stderr_fd(h)
+        while true {
+            let c = fd_read(ofd, 4096)
+            if bytes_len(c) == 0 {
+                break
+            }
+        }
+        while true {
+            let c = fd_read(efd, 4096)
+            if bytes_len(c) == 0 {
+                break
+            }
+        }
+    }
+    return proc_wait(h)
+}
+
+struct ContainerLaunchOpts {
+    runtime_bin: Str,
+    container_ref: Str,
+    image: Str,
+    push_stub_opt: Str,
+    arch_opt: Str,
+    force_sidecar: i64,
+    force_tier3: i64,
+}
+
+fn wedge_spawn_container_stub(opts: ContainerLaunchOpts) -> i64
+    needs { SysRaw }
+{
+    let rt = opts.runtime_bin
+    let cname = opts.container_ref
+    let target_arch = wedge_container_arch(rt, opts.arch_opt)
+    if opts.force_sidecar == 0 {
+        let local_stub = wedge_ensure_linux_stub(opts.push_stub_opt, target_arch, "0.2.1")
+        if local_stub.len() > 0 {
+            let remote_stub = "/tmp/.back9-stub-0.2.1"
+            let cp_args = svec_new()
+            let _ = svec_push(cp_args, "cp")
+            let _ = svec_push(cp_args, local_stub)
+            let _ = svec_push(cp_args, f"{cname}:{remote_stub}")
+            if wedge_run_quiet(rt, cp_args) == 0 {
+                let ex_args = svec_new()
+                let _ = svec_push(ex_args, "exec")
+                let _ = svec_push(ex_args, "-i")
+                let _ = svec_push(ex_args, cname)
+                let _ = svec_push(ex_args, remote_stub)
+                let _ = svec_push(ex_args, "--mode")
+                let _ = svec_push(ex_args, "wedge")
+                let _ = svec_push(ex_args, "--stdio")
+                if opts.force_tier3 == 1 {
+                    let _ = svec_push(ex_args, "--tier3")
+                }
+                var eh = -1
+                trusted {
+                    eh = proc_spawn(rt, ex_args, "", svec_new())
+                }
+                if eh >= 0 {
+                    return eh
+                }
+            }
+        }
+    }
+    let run_args = svec_new()
+    let _ = svec_push(run_args, "run")
+    let _ = svec_push(run_args, "--rm")
+    let _ = svec_push(run_args, "-i")
+    let _ = svec_push(run_args, f"--pid=container:{cname}")
+    let _ = svec_push(run_args, f"--network=container:{cname}")
+    let _ = svec_push(run_args, opts.image)
+    let _ = svec_push(run_args, "--mode")
+    let _ = svec_push(run_args, "wedge")
+    let _ = svec_push(run_args, "--stdio")
+    if opts.force_tier3 == 1 {
+        let _ = svec_push(run_args, "--tier3")
+    }
+    var rh = -1
+    trusted {
+        rh = proc_spawn(rt, run_args, "", svec_new())
+    }
+    return rh
 }
 
 fn wedge_default_target_arch() -> Str
@@ -679,7 +863,7 @@ pub fn wedge_run_local(store_dir: Str, closure_spec: Str, target_container: Str,
     if cname.len() == 0 {
         cname = "app"
     }
-    let patch = back9_wedge_k8s_patch(cname, "ghcr.io/jpetrucciani/back9-stub:v0.2.0", "wedge")
+    let patch = back9_wedge_k8s_patch(cname, "ghcr.io/jpetrucciani/back9-stub:v0.2.1", "wedge")
     var exec_line = "strace -p 1"
     if cmd.len() > 0 {
         exec_line = f"{cmd} {cmd_args}".trim()
@@ -715,7 +899,7 @@ pub fn wedge_run_local(store_dir: Str, closure_spec: Str, target_container: Str,
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("wedge", "0.2.0", "Hot-Inject /nix/store & tekbox into Kubernetes Pods or SSH hosts (back9)")
+    let app = cli_new("wedge", "0.2.1", "Hot-Inject /nix/store & tekbox into Kubernetes pods, Docker/Podman containers, or SSH hosts (back9)")
     let _ = cli_opt(app, "pkg", "p", "Comma-separated tools ($PATH names, store paths, or nixpkgs# installables)", "")
     let _ = cli_opt(app, "nix", "N", "Nix expression (`{ pkgs }: [ pkgs.strace ]`, `pkgs: [...]`, buildEnv) or .nix file", "")
     let _ = cli_opt(app, "closure", "C", "Alias for --pkg (closure CSV, store path, or Nix installable)", "")
@@ -723,22 +907,23 @@ pub fn main() -> i64
     let _ = cli_env(app, "store", "BACK9_STORE")
     let _ = cli_flag(app, "no-tekbox", "T", "Disable automatic tekbox (130-applet toolkit & shell) injection")
     let _ = cli_path_opt(app, "tekbox-bin", "B", "Path to local Linux static tekbox binary (auto-cached from static.g7c.us if empty)", "")
-    let _ = cli_opt(app, "arch", "a", "Target Linux architecture for auto-fetched tekbox (x86_64-linux or aarch64-linux)", "")
+    let _ = cli_opt(app, "arch", "a", "Target Linux architecture for auto-fetched tekbox/stub (x86_64-linux or aarch64-linux)", "")
     let _ = cli_path_opt(app, "stub", "S", "Path to local back9-stub binary for live stdio mux + closure injection", "")
     let _ = cli_env(app, "stub", "BACK9_STUB")
     let _ = cli_opt(app, "remote-stub", "R", "Path to back9-stub on remote SSH target (auto-bootstrapped if empty)", "")
-    let _ = cli_path_opt(app, "push-stub", "P", "Upload a local Linux back9-stub over SSH stdin (air-gapped/dev hosts)", "")
+    let _ = cli_path_opt(app, "push-stub", "P", "Upload/inject a local Linux back9-stub over SSH or docker/podman cp (air-gapped/dev)", "")
     let _ = cli_path_opt(app, "materialize", "M", "Tier-3 zero-priv destination directory", "")
     let _ = cli_opt(app, "container", "c", "Target Kubernetes container name (auto-detected from pod spec if empty)", "")
     let _ = cli_env(app, "container", "BACK9_CONTAINER")
-    let _ = cli_opt(app, "image", "i", "EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.0")
+    let _ = cli_opt(app, "image", "i", "Sidecar/EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.1")
     let _ = cli_opt(app, "ephemeral", "e", "Attach to an already-running ephemeral container name", "")
     let _ = cli_path_opt(app, "kubeconfig", "k", "Path to kubeconfig file (defaults to $KUBECONFIG or ~/.kube/config)", "")
     let _ = cli_flag(app, "kubectl", "K", "Use `kubectl exec -i` transport instead of direct TLS WebSocket")
+    let _ = cli_flag(app, "sidecar", "D", "Force sidecar container (`docker/podman run --pid=container:... --network=container:...`) instead of direct `cp`+`exec`")
     let _ = cli_flag(app, "tier3", "3", "Force Tier-3 zero-privilege 9P closure materialization on stub")
     let _ = cli_flag(app, "tty", "t", "Allocate a remote PTY for interactive commands")
     let _ = cli_flag(app, "local", "l", "Run in local verification mode")
-    let _ = cli_pos(app, "target", "Target pod (k8s://<ns>/<pod> or k8s://<pod>) or SSH host ([ssh://]user@host)", 0)
+    let _ = cli_pos(app, "target", "Target (k8s://<ns>/<pod>, docker://<c>, podman://<c>, or [ssh://]user@host)", 0)
     let _ = cli_allow_passthrough(app, "Command to execute remotely after `--` (defaults to interactive `tekbox sh`)")
     let m = cli_parse(app)
     if cli_handled(m) != 0 {
@@ -760,6 +945,7 @@ pub fn main() -> i64
     let existing_ec = cli_get(m, "ephemeral")
     let kubeconfig_path = cli_get(m, "kubeconfig")
     let use_kubectl = cli_has(m, "kubectl")
+    let force_sidecar = cli_has(m, "sidecar")
     let force_tier3 = cli_has(m, "tier3")
     var use_pty = cli_has(m, "tty")
     let local_mode = cli_has(m, "local")
@@ -793,11 +979,16 @@ pub fn main() -> i64
     }
     let is_live = stub_path.len() > 0 || local_mode == 0 && target_arg.len() > 0
     if is_live {
+        let scheme = wedge_target_scheme(target_arg)
         var tekbox_bin = ""
         if no_tekbox == 0 {
             var target_arch = arch_opt
             if target_arch.len() == 0 {
-                target_arch = wedge_default_target_arch()
+                if scheme.eq("docker") == 1 || scheme.eq("podman") == 1 {
+                    target_arch = wedge_container_arch(scheme, "")
+                } else {
+                    target_arch = wedge_default_target_arch()
+                }
             }
             tekbox_bin = wedge_ensure_tekbox(tekbox_bin_opt, target_arch)
         }
@@ -833,13 +1024,26 @@ pub fn main() -> i64
             }
             return wedge_run_proc_mux(sh, sess)
         }
-        let is_k8s = str_starts_with(target_arg, "k8s://") == 1 || str_starts_with(target_arg, "ssh://") == 0 && target_arg.contains("@") == 0 && str_index_of(target_arg, "/") > 0
-        if is_k8s == 0 {
+        if scheme.eq("docker") == 1 || scheme.eq("podman") == 1 {
+            let cref = str_slice(target_arg, 9, target_arg.len())
+            if cref.len() == 0 {
+                let _ = eprint_str(f"wedge error: missing container name in `{target_arg}`")
+                return 1
+            }
+            let copts = ContainerLaunchOpts { runtime_bin: scheme, container_ref: cref, image: image, push_stub_opt: push_stub_opt, arch_opt: arch_opt, force_sidecar: force_sidecar, force_tier3: force_tier3 }
+            let ch = wedge_spawn_container_stub(copts)
+            if ch < 0 {
+                let _ = eprint_str(f"wedge error: failed to launch `{scheme}` stub for `{cref}`")
+                return 1
+            }
+            return wedge_run_proc_mux(ch, sess)
+        }
+        if scheme.eq("ssh") == 1 {
             var ssh_target = target_arg
             if str_starts_with(ssh_target, "ssh://") == 1 {
                 ssh_target = str_slice(ssh_target, 6, ssh_target.len())
             }
-            let sh = mux_ssh_spawn_stub(ssh_target, "0.2.0", "wedge", remote_stub_opt, push_stub_opt)
+            let sh = mux_ssh_spawn_stub(ssh_target, "0.2.1", "wedge", remote_stub_opt, push_stub_opt)
             if sh < 0 {
                 let _ = eprint_str(f"wedge error: failed to spawn/bootstrap ssh to `{ssh_target}`")
                 return 1

@@ -1,6 +1,6 @@
 [package]
 name = "back9"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2026"
 capabilities = ["sys_raw"]
 
@@ -23,6 +23,22 @@ path = "bins/wedge.tek"
 [[bin]]
 name = "hook"
 path = "bins/hook.tek"
+
+[[bin]]
+name = "chip"
+path = "bins/chip.tek"
+
+[[bin]]
+name = "slice"
+path = "bins/slice.tek"
+
+[[bin]]
+name = "fairway"
+path = "bins/fairway.tek"
+
+[[bin]]
+name = "scramble"
+path = "bins/scramble.tek"
 
 [[bin]]
 name = "back9-stub"

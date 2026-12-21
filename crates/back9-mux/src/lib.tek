@@ -31,6 +31,22 @@ pub fn mux_kind_net_l3() -> i64 {
     return 3
 }
 
+pub fn mux_kind_tcp() -> i64 {
+    return 4
+}
+
+pub fn mux_tcp_open() -> i64 {
+    return 1
+}
+
+pub fn mux_tcp_eof() -> i64 {
+    return 2
+}
+
+pub fn mux_tcp_rst() -> i64 {
+    return 4
+}
+
 pub fn mux_flag_none() -> i64 {
     return 0
 }
@@ -380,19 +396,212 @@ pub fn mux_ctl_decode_exec_ack_dir(payload: Bytes) -> Str {
     return bytes_to_str(bytes_slice(payload, 4, 4 + dlen))
 }
 
-pub fn mux_ssh_bootstrap_cmd(version: Str, mode: Str, remote_stub: Str) -> Str {
+pub fn mux_target_scheme(target: Str) -> Str {
+    if str_starts_with(target, "docker://") == 1 {
+        return "docker"
+    }
+    if str_starts_with(target, "podman://") == 1 {
+        return "podman"
+    }
+    if str_starts_with(target, "k8s://") == 1 {
+        return "k8s"
+    }
+    if str_starts_with(target, "ssh://") == 1 {
+        return "ssh"
+    }
+    if target.contains("@") == 0 && str_index_of(target, "/") > 0 {
+        return "k8s"
+    }
+    return "ssh"
+}
+
+fn mux_run_capture(bin: Str, args: StrVec) -> Str
+    needs { SysRaw }
+{
+    var h = -1
+    trusted {
+        h = proc_spawn(bin, args, "", svec_new())
+    }
+    if h < 0 {
+        return ""
+    }
+    let out_b = bytes_new()
+    trusted {
+        let ofd = proc_stdout_fd(h)
+        let _ = proc_close_stdin(h)
+        while true {
+            let c = fd_read(ofd, 8192)
+            if bytes_len(c) == 0 {
+                break
+            }
+            let _ = bytes_push_bytes(out_b, c)
+        }
+    }
+    let rc = proc_wait(h)
+    if rc != 0 {
+        return ""
+    }
+    return bytes_to_str(out_b).trim()
+}
+
+pub fn mux_run_quiet(bin: Str, args: StrVec) -> i64
+    needs { SysRaw }
+{
+    var h = -1
+    trusted {
+        h = proc_spawn(bin, args, "", svec_new())
+    }
+    if h < 0 {
+        return -1
+    }
+    trusted {
+        let _ = proc_close_stdin(h)
+        let ofd = proc_stdout_fd(h)
+        let efd = proc_stderr_fd(h)
+        while true {
+            let c = fd_read(ofd, 4096)
+            if bytes_len(c) == 0 {
+                break
+            }
+        }
+        while true {
+            let c = fd_read(efd, 4096)
+            if bytes_len(c) == 0 {
+                break
+            }
+        }
+    }
+    return proc_wait(h)
+}
+
+pub fn mux_find_in_path(cmd: Str) -> Str {
+    if cmd.len() == 0 || str_index_of(cmd, "/") >= 0 {
+        return cmd
+    }
+    let path_env = env_get("PATH")
+    let n = str_split_count(path_env, ":")
+    var i = 0
+    while i < n {
+        let dir = str_split_get(path_env, ":", i)
+        if dir.len() > 0 {
+            let cand = f"{dir}/{cmd}"
+            if fs_lstat_mode(cand) >= 0 {
+                return cand
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+pub fn mux_default_linux_arch() -> Str
+    needs { SysRaw }
+{
+    let args = svec_new()
+    let _ = svec_push(args, "-m")
+    let m = mux_run_capture("uname", args)
+    if m.eq("aarch64") == 1 || m.eq("arm64") == 1 {
+        let sargs = svec_new()
+        let _ = svec_push(sargs, "-s")
+        let os = mux_run_capture("uname", sargs)
+        if os.eq("Linux") == 1 {
+            return "aarch64-linux"
+        }
+    }
+    return "x86_64-linux"
+}
+
+pub fn mux_container_arch(runtime_bin: Str, arch_opt: Str) -> Str
+    needs { SysRaw }
+{
+    if arch_opt.len() > 0 {
+        return arch_opt
+    }
+    let args = svec_new()
+    let _ = svec_push(args, "info")
+    let _ = svec_push(args, "--format")
+    let _ = svec_push(args, "{{.Architecture}}")
+    let raw = mux_run_capture(runtime_bin, args)
+    if raw.eq("aarch64") == 1 || raw.eq("arm64") == 1 {
+        return "aarch64-linux"
+    }
+    if raw.eq("x86_64") == 1 || raw.eq("amd64") == 1 {
+        return "x86_64-linux"
+    }
+    return mux_default_linux_arch()
+}
+
+pub fn mux_ensure_linux_stub(explicit_bin: Str, target_arch: Str, version: Str) -> Str
+    needs { SysRaw }
+{
+    if explicit_bin.len() > 0 && fs_lstat_mode(explicit_bin) >= 0 {
+        return explicit_bin
+    }
+    let sargs = svec_new()
+    let _ = svec_push(sargs, "-s")
+    let host_os = mux_run_capture("uname", sargs)
+    if host_os.eq("Linux") == 1 && mux_default_linux_arch().eq(target_arch) == 1 {
+        let local_stub = mux_find_in_path("back9-stub")
+        if local_stub.len() > 0 {
+            let real = fs_realpath(local_stub)
+            if real.len() > 0 && fs_lstat_mode(real) >= 0 {
+                return real
+            }
+            return local_stub
+        }
+    }
+    let home = env_get("HOME")
+    if home.len() == 0 {
+        return ""
+    }
+    let cache_dir = f"{home}/.cache/back9"
+    let cache_bin = f"{cache_dir}/back9-stub-{version}-{target_arch}"
+    if fs_lstat_mode(cache_bin) >= 0 {
+        return cache_bin
+    }
+    let _ = fs_mkdir_all(cache_dir)
+    let sh_args = svec_new()
+    let _ = svec_push(sh_args, "-c")
+    let url = f"https://static.g7c.us/back9/{version}/bin/{target_arch}"
+    let dl_script = f"set -eu; t=\"{cache_bin}.tmp.$$\"; h=\"{cache_bin}.sha.$$\"; trap 'rm -f \"$t\" \"$h\"' EXIT; curl -fsSL \"{url}/back9-stub\" -o \"$t\"; curl -fsSL \"{url}/back9-stub.sha256\" -o \"$h\"; want=$(awk '{{print $1}}' \"$h\"); if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum \"$t\" | awk '{{print $1}}'); else got=$(shasum -a 256 \"$t\" | awk '{{print $1}}'); fi; [ -n \"$want\" ] && [ \"$want\" = \"$got\" ]; chmod +x \"$t\"; mv \"$t\" \"{cache_bin}\"; rm -f \"$h\"; trap - EXIT"
+    let _ = svec_push(sh_args, dl_script)
+    var dh = -1
+    trusted {
+        dh = proc_spawn("/bin/sh", sh_args, "", svec_new())
+    }
+    if dh >= 0 {
+        let rc = proc_wait(dh)
+        if rc == 0 && fs_lstat_mode(cache_bin) >= 0 {
+            return cache_bin
+        }
+    }
+    return ""
+}
+
+pub fn mux_ssh_bootstrap_cmd_extra(version: Str, mode: Str, remote_stub: Str, extra_args: Str) -> Str {
     if remote_stub.len() > 0 {
+        if extra_args.len() > 0 {
+            return f"exec \"{remote_stub}\" --mode {mode} --stdio {extra_args}"
+        }
         return f"exec \"{remote_stub}\" --mode {mode} --stdio"
     }
     let url = f"https://static.g7c.us/back9/{version}/bin"
-    let s1 = f"set -eu; if c=$(command -v back9-stub 2>/dev/null) && [ \"$(\"$c\" --version 2>/dev/null || true)\" = \"back9-stub {version}\" ]; then exec \"$c\" --mode {mode} --stdio; fi; "
+    var tail = f"--mode {mode} --stdio"
+    if extra_args.len() > 0 {
+        tail = f"--mode {mode} --stdio {extra_args}"
+    }
+    let s1 = f"set -eu; if c=$(command -v back9-stub 2>/dev/null) && [ \"$(\"$c\" --version 2>/dev/null || true)\" = \"back9-stub {version}\" ]; then exec \"$c\" {tail}; fi; "
     let s2 = f"p=\"$HOME/.cache/back9/back9-stub-{version}\"; if [ ! -x \"$p\" ]; then mkdir -p \"$HOME/.cache/back9\"; "
     let s3 = "a=$(uname -m); case \"$a\" in x86_64|amd64) s=x86_64-linux;; aarch64|arm64) s=aarch64-linux;; *) echo \"back9: unsupported arch: $a\" >&2; exit 1;; esac; "
     let s4 = f"t=\"$p.tmp.$$\"; h=\"$p.sha.$$\"; trap 'rm -f \"$t\" \"$h\"' EXIT; "
     let s5 = f"if command -v curl >/dev/null 2>&1; then curl -fsSL \"{url}/$s/back9-stub\" -o \"$t\" >&2 && curl -fsSL \"{url}/$s/back9-stub.sha256\" -o \"$h\" >&2; elif command -v wget >/dev/null 2>&1; then wget -qO \"$t\" \"{url}/$s/back9-stub\" >&2 && wget -qO \"$h\" \"{url}/$s/back9-stub.sha256\" >&2; else echo 'back9: need curl or wget (or use --push-stub)' >&2; exit 1; fi; "
     let s6 = "want=$(awk '{print $1}' \"$h\"); if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum \"$t\" | awk '{print $1}'); elif command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 \"$t\" | awk '{print $1}'); elif command -v openssl >/dev/null 2>&1; then got=$(openssl dgst -sha256 \"$t\" | awk '{print $NF}'); else echo 'back9: need sha256sum, shasum, or openssl' >&2; exit 1; fi; "
-    let s7 = f"[ -n \"$want\" ] && [ \"$want\" = \"$got\" ] || {{ echo 'back9: sha256 mismatch for back9-stub' >&2; exit 1; }}; chmod +x \"$t\"; mv \"$t\" \"$p\"; rm -f \"$h\"; trap - EXIT; fi; exec \"$p\" --mode {mode} --stdio"
+    let s7 = f"[ -n \"$want\" ] && [ \"$want\" = \"$got\" ] || {{ echo 'back9: sha256 mismatch for back9-stub' >&2; exit 1; }}; chmod +x \"$t\"; mv \"$t\" \"$p\"; rm -f \"$h\"; trap - EXIT; fi; exec \"$p\" {tail}"
     return f"{s1}{s2}{s3}{s4}{s5}{s6}{s7}"
+}
+
+pub fn mux_ssh_bootstrap_cmd(version: Str, mode: Str, remote_stub: Str) -> Str {
+    return mux_ssh_bootstrap_cmd_extra(version, mode, remote_stub, "")
 }
 
 pub fn mux_ssh_push_stub(target: Str, local_stub_path: Str, version: Str) -> Str
@@ -466,7 +675,7 @@ pub fn mux_ssh_push_stub(target: Str, local_stub_path: Str, version: Str) -> Str
     return bytes_to_str(out_b).trim()
 }
 
-pub fn mux_ssh_spawn_stub(target: Str, version: Str, mode: Str, remote_stub: Str, push_stub: Str) -> i64
+pub fn mux_ssh_spawn_stub_extra(target: Str, version: Str, mode: Str, remote_stub: Str, push_stub: Str, extra_args: Str) -> i64
     needs { SysRaw }
 {
     var rstub = remote_stub
@@ -476,7 +685,7 @@ pub fn mux_ssh_spawn_stub(target: Str, version: Str, mode: Str, remote_stub: Str
             return -1
         }
     }
-    let cmd = mux_ssh_bootstrap_cmd(version, mode, rstub)
+    let cmd = mux_ssh_bootstrap_cmd_extra(version, mode, rstub, extra_args)
     let ssh_args = svec_new()
     let _ = svec_push(ssh_args, "-T")
     let _ = svec_push(ssh_args, "-o")
@@ -490,6 +699,12 @@ pub fn mux_ssh_spawn_stub(target: Str, version: Str, mode: Str, remote_stub: Str
         h = proc_spawn("ssh", ssh_args, "", svec_new())
     }
     return h
+}
+
+pub fn mux_ssh_spawn_stub(target: Str, version: Str, mode: Str, remote_stub: Str, push_stub: Str) -> i64
+    needs { SysRaw }
+{
+    return mux_ssh_spawn_stub_extra(target, version, mode, remote_stub, push_stub, "")
 }
 
 test "back9_mux_control_priority_and_enum_match" {

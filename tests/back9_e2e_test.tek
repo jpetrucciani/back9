@@ -193,3 +193,53 @@ test "e2e_ssh_bootstrap_sha256_and_k8s_hook_net_primitives" {
     let _ = ninep_handle_frame(tb_srv, ninep_req_clunk(7, 2))
     let _ = ninep_handle_frame(tb_srv, ninep_req_clunk(8, 3))
 }
+
+test "e2e_chip_slice_scheme_tcp_mux_and_http_header_match" {
+    assert_str_eq(mux_target_scheme("k8s://prod/api-0"), "k8s")
+    assert_str_eq(mux_target_scheme("prod/api-0"), "k8s")
+    assert_str_eq(mux_target_scheme("docker://my-api"), "docker")
+    assert_str_eq(mux_target_scheme("podman://my-worker"), "podman")
+    assert_str_eq(mux_target_scheme("ssh://user@host"), "ssh")
+    assert_str_eq(mux_target_scheme("user@host"), "ssh")
+    assert_str_eq(mux_target_scheme("gpu-box"), "ssh")
+    let req = bytes_from_str("GET /api/v1/items HTTP/1.1\r\nHost: api.svc\r\nX-Dev: jacobi\r\nUser-Agent: curl\r\n\r\n")
+    assert_gt(slice_header_end(req), 20)
+    assert_eq(slice_match_http_header(req, "x-dev: jacobi"), 1)
+    assert_eq(slice_match_http_header(req, "X-Dev=jacobi"), 1)
+    assert_eq(slice_match_http_header(req, "X-Dev: other"), 0)
+    assert_eq(slice_match_http_header(req, "X-Missing: 1"), 0)
+    assert_str_eq(slice_parse_host_port_host("127.0.0.1:8080", "0.0.0.0"), "127.0.0.1")
+    assert_eq(slice_parse_host_port_port("127.0.0.1:8080"), 8080)
+    assert_str_eq(slice_parse_host_port_host("9000", "0.0.0.0"), "0.0.0.0")
+    assert_eq(slice_parse_host_port_port("9000"), 9000)
+    let f = mux_wire_encode(7, mux_kind_tcp(), mux_tcp_open(), bytes_from_str("GET /"))
+    assert_eq(mux_frame_ok(f), 1)
+    assert_eq(mux_frame_stream_id(f), 7)
+    assert_eq(mux_frame_kind(f), 4)
+    assert_eq(mux_frame_flags(f), 1)
+    assert_str_eq(bytes_to_str(mux_frame_payload(f)), "GET /")
+    let ro_dir = test_tempdir()
+    let _ = fs_write_str(test_path_join(ro_dir, "data.txt"), "chip-read-only")
+    let ro_srv = ninep_server_new(ro_dir, 1, "")
+    let _ = ninep_handle_frame(ro_srv, ninep_req_attach(1, 1))
+    let rmk = ninep_handle_frame(ro_srv, ninep_req_mkdir(2, 1, "blocked", 493))
+    assert_eq(ninep_msg_type(rmk), ninep_rerror())
+}
+
+test "e2e_fairway_and_scramble_k8s_json_parsers" {
+    assert_str_eq(k8s_url_encode("app=api,env=prod"), "app%3Dapi%2Cenv%3Dprod")
+    let pod_list = "{\"items\":[{\"metadata\":{\"name\":\"api-0\"},\"spec\":{\"nodeName\":\"node-a\",\"containers\":[{\"name\":\"app\"}]},\"status\":{\"phase\":\"Running\",\"podIP\":\"10.42.0.5\"}},{\"metadata\":{\"name\":\"api-1\"},\"spec\":{\"nodeName\":\"node-b\",\"containers\":[{\"name\":\"app\"}]},\"status\":{\"phase\":\"Pending\"}}]}"
+    let items = k8s_json_extract_items(pod_list)
+    assert_eq(svec_len(items), 2)
+    assert_str_eq(k8s_json_extract_metadata_name(svec_get(items, 0)), "api-0")
+    assert_str_eq(k8s_json_extract_metadata_name(svec_get(items, 1)), "api-1")
+    let s0 = k8s_json_pod_summary(svec_get(items, 0))
+    assert_str_eq(s0, "api-0\tRunning\t10.42.0.5\tnode-a\tapp")
+    let cm = "{\"metadata\":{\"name\":\"app-cfg\"},\"data\":{\"config.yaml\":\"port: 8080\\nmode: prod\",\"flag\":\"on\"}}"
+    let keys = k8s_json_extract_data_keys(cm)
+    assert_eq(svec_len(keys), 2)
+    assert_str_eq(k8s_json_extract_data_val(cm, "config.yaml"), "port: 8080\nmode: prod")
+    assert_str_eq(k8s_json_extract_data_val(cm, "flag"), "on")
+    let svc = "{\"metadata\":{\"name\":\"api\"},\"spec\":{\"type\":\"ClusterIP\",\"clusterIP\":\"10.43.0.10\"}}"
+    assert_contains(k8s_json_service_summary(svc), "clusterIP: 10.43.0.10")
+}

@@ -1,4 +1,4 @@
-//! back9-stub — Tiny static remote sidecar supporting `--mode fore|wedge|hook` and live `--stdio` sessions.
+//! back9-stub — Tiny static remote sidecar supporting `--mode fore|wedge|hook|chip|slice` and live `--stdio` sessions.
 import std::bytes
 import std::fs
 import std::sys_raw
@@ -113,7 +113,7 @@ fn stub_drain_fuse_once(inout br: FuseBridge, fuse_fd: i64) -> i64
     return 1
 }
 
-fn stub_run_fore_session(exec_payload: Bytes) -> i64
+fn stub_run_fore_session(exec_payload: Bytes, force_tier3: i64) -> i64
     needs { SysRaw }
 {
     let use_pty = mux_ctl_decode_exec_pty(exec_payload)
@@ -128,337 +128,6 @@ fn stub_run_fore_session(exec_payload: Bytes) -> i64
     }
     let pid = sys_getpid()
     let mountpoint = f"/tmp/back9-{pid}"
-    let fuse_fd = stub_mount_fuse_private(mountpoint)
-    if fuse_fd < 0 {
-        let err_b = bytes_from_str(f"back9-stub: failed to mount FUSE at {mountpoint} (errno={sys_last_errno()})\n")
-        let _ = mux_wire_write(1, 2, mux_kind_stdio(), mux_flag_stderr(), err_b)
-        let _ = mux_wire_write(1, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 126, 0))
-        return 1
-    }
-    br.local_uid = sys_getuid()
-    br.local_gid = stub_current_gid()
-    let sh_args = svec_new()
-    let _ = svec_push(sh_args, "-c")
-    let _ = svec_push(sh_args, "cd \"$1\" || exit 126; shift; exec \"$@\"")
-    let _ = svec_push(sh_args, "back9-exec")
-    let _ = svec_push(sh_args, mountpoint)
-    let _ = svec_push(sh_args, cmd)
-    var ai = 0
-    let an = svec_len(cmd_args)
-    while ai < an {
-        let _ = svec_push(sh_args, svec_get(cmd_args, ai))
-        ai = ai + 1
-    }
-    var out_fd = -1
-    var err_fd = -1
-    if use_pty == 1 {
-        var ph = -1
-        trusted {
-            ph = pty_spawn("/bin/sh", sh_args, "/tmp", rows, cols)
-        }
-        if ph < 0 {
-            let _ = stub_unmount_fuse(mountpoint, fuse_fd)
-            let _ = mux_wire_write(1, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 127, 0))
-            return 1
-        }
-        br.child_pty_h = ph
-        trusted {
-            out_fd = pty_master_fd(ph)
-            let _ = fd_set_nonblocking(out_fd, 1)
-        }
-        br.child_in_fd = out_fd
-    } else {
-        var ch = -1
-        trusted {
-            ch = proc_spawn("/bin/sh", sh_args, "/tmp", svec_new())
-        }
-        if ch < 0 {
-            let _ = stub_unmount_fuse(mountpoint, fuse_fd)
-            let _ = mux_wire_write(1, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 127, 0))
-            return 1
-        }
-        br.child_proc_h = ch
-        trusted {
-            br.child_in_fd = proc_stdin_fd(ch)
-            out_fd = proc_stdout_fd(ch)
-            err_fd = proc_stderr_fd(ch)
-            let _ = fd_set_nonblocking(out_fd, 1)
-            let _ = fd_set_nonblocking(err_fd, 1)
-        }
-    }
-    let ack = mux_ctl_encode_exec_ack(2, mountpoint)
-    let _ = mux_wire_write(1, 0, mux_kind_control(), mux_flag_ack(), ack)
-    var out_open = 1
-    var err_open = 0
-    if err_fd >= 0 {
-        err_open = 1
-    }
-    var exit_code = -2
-    while true {
-        var did_work = 0
-        if sys_poll_fd(fuse_fd, 0) == 1 {
-            let _ = stub_drain_fuse_once(inout br, fuse_fd)
-            did_work = 1
-        }
-        if out_open == 1 {
-            var chunk = bytes_new()
-            trusted {
-                chunk = fd_read(out_fd, 32768)
-            }
-            if bytes_len(chunk) > 0 {
-                let _ = mux_wire_write(1, 2, mux_kind_stdio(), 0, chunk)
-                did_work = 1
-            } else {
-                let e = sys_last_errno()
-                if e != 11 && e != 35 {
-                    out_open = 0
-                }
-            }
-        }
-        if err_open == 1 {
-            var echunk = bytes_new()
-            trusted {
-                echunk = fd_read(err_fd, 32768)
-            }
-            if bytes_len(echunk) > 0 {
-                let _ = mux_wire_write(1, 2, mux_kind_stdio(), mux_flag_stderr(), echunk)
-                did_work = 1
-            } else {
-                let e = sys_last_errno()
-                if e != 11 && e != 35 {
-                    err_open = 0
-                }
-            }
-        }
-        if br.mux_eof == 0 && sys_poll_fd(0, 0) == 1 {
-            let mf = mux_wire_read_raw(0)
-            if mux_frame_ok(mf) == 0 {
-                br.mux_eof = 1
-            } else {
-                let _ = fuse_dispatch_interleaved(inout br, mf)
-                did_work = 1
-            }
-        }
-        if exit_code == -2 {
-            if br.child_pty_h >= 0 {
-                trusted {
-                    exit_code = pty_try_wait(br.child_pty_h)
-                }
-            } else if br.child_proc_h >= 0 {
-                trusted {
-                    exit_code = proc_try_wait(br.child_proc_h)
-                }
-            }
-        }
-        if exit_code != -2 && out_open == 0 && err_open == 0 {
-            break
-        }
-        if exit_code != -2 && br.child_pty_h >= 0 && did_work == 0 {
-            break
-        }
-        if br.mux_eof == 1 && exit_code != -2 {
-            break
-        }
-        if did_work == 0 {
-            if sys_poll_fd(fuse_fd, 2) == 1 {
-                let _ = stub_drain_fuse_once(inout br, fuse_fd)
-            }
-        }
-    }
-    if br.child_pty_h >= 0 {
-        trusted {
-            let _ = pty_wait(br.child_pty_h)
-        }
-    } else if br.child_proc_h >= 0 {
-        let _ = proc_wait(br.child_proc_h)
-    }
-    if exit_code < 0 {
-        exit_code = 1
-    }
-    let _ = mux_wire_write(1, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), exit_code, 0))
-    let _ = stub_unmount_fuse(mountpoint, fuse_fd)
-    return 0
-}
-
-fn stub_remove_tree(dir: Str, depth: i64) -> i64 {
-    if depth > 16 || dir.len() == 0 {
-        return 0
-    }
-    let names = fs_readdir(dir)
-    let n = svec_len(names)
-    var i = 0
-    while i < n {
-        let nm = svec_get(names, i)
-        if nm.len() > 0 && nm.eq(".") == 0 && nm.eq("..") == 0 {
-            let child = f"{dir}/{nm}"
-            let mode = fs_lstat_mode(child)
-            if mode >= 0 && mode & 61440 == 16384 {
-                let _ = stub_remove_tree(child, depth + 1)
-            } else {
-                let _ = fs_remove(child)
-            }
-        }
-        i = i + 1
-    }
-    let _ = fs_rmdir(dir)
-    return 0
-}
-
-fn stub_resolve_wedge_rel(inout br: FuseBridge, root_entries: StrVec, cmd: Str) -> Str
-    needs { SysRaw }
-{
-    if cmd.len() == 0 || str_index_of(cmd, "/") >= 0 {
-        return ""
-    }
-    var i = 0
-    let n = svec_len(root_entries)
-    while i < n {
-        let ename = svec_get(root_entries, i)
-        let bins = fuse_ninep_list_dir(inout br, f"{ename}/bin")
-        var j = 0
-        let bn = svec_len(bins)
-        while j < bn {
-            if svec_get(bins, j).eq(cmd) == 1 {
-                return f"{ename}/bin/{cmd}"
-            }
-            j = j + 1
-        }
-        i = i + 1
-    }
-    return ""
-}
-
-fn stub_find_nix_ld_so(inout br: FuseBridge, mountpoint: Str, root_entries: StrVec) -> Str
-    needs { SysRaw }
-{
-    var i = 0
-    let n = svec_len(root_entries)
-    while i < n {
-        let ename = svec_get(root_entries, i)
-        if ename.contains("glibc") == 1 {
-            let libs = fuse_ninep_list_dir(inout br, f"{ename}/lib")
-            var j = 0
-            let ln = svec_len(libs)
-            while j < ln {
-                let lf = svec_get(libs, j)
-                if lf.eq("ld-linux-x86-64.so.2") == 1 || lf.eq("ld-linux-aarch64.so.1") == 1 {
-                    return f"{mountpoint}/{ename}/lib/{lf}"
-                }
-                j = j + 1
-            }
-        }
-        i = i + 1
-    }
-    return ""
-}
-
-fn stub_bytes_contains_nix_store(buf: Bytes) -> i64 {
-    let n = bytes_len(buf)
-    if n < 16 {
-        return 0
-    }
-    if bytes_get_u8(buf, 0) != 127 || bytes_get_u8(buf, 1) != 69 || bytes_get_u8(buf, 2) != 76 || bytes_get_u8(buf, 3) != 70 {
-        return 0
-    }
-    let needle = bytes_from_str("/nix/store/")
-    let m = bytes_len(needle)
-    var i = 0
-    while i + m <= n {
-        var ok = 1
-        var j = 0
-        while j < m {
-            if bytes_get_u8(buf, i + j) != bytes_get_u8(needle, j) {
-                ok = 0
-                break
-            }
-            j = j + 1
-        }
-        if ok == 1 {
-            return 1
-        }
-        i = i + 1
-    }
-    return 0
-}
-
-fn stub_can_use_nix_store_dir() -> i64 {
-    let m = fs_lstat_mode("/nix/store")
-    if m >= 0 {
-        let entries = fs_readdir("/nix/store")
-        var real_count = 0
-        var i = 0
-        while i < svec_len(entries) {
-            let e = svec_get(entries, i)
-            if e.len() > 0 && e.eq(".") == 0 && e.eq("..") == 0 {
-                real_count = real_count + 1
-            }
-            i = i + 1
-        }
-        if real_count == 0 {
-            let probe = "/nix/store/.back9-probe"
-            let ok = fs_write_str(probe, "")
-            if ok == 1 {
-                let _ = fs_remove(probe)
-                return 1
-            }
-        }
-        return 0
-    }
-    let mk = fs_mkdir_all("/nix/store")
-    if mk == 1 && fs_lstat_mode("/nix/store") >= 0 {
-        return 1
-    }
-    return 0
-}
-
-fn stub_run_wedge_session(exec_payload: Bytes, force_tier3: i64) -> i64
-    needs { SysRaw }
-{
-    let use_pty = mux_ctl_decode_exec_pty(exec_payload)
-    let rows = mux_ctl_decode_exec_rows(exec_payload)
-    let cols = mux_ctl_decode_exec_cols(exec_payload)
-    let cmd = mux_ctl_decode_exec_cmd(exec_payload)
-    let cmd_args = mux_ctl_decode_exec_args(exec_payload)
-    var br = fuse_bridge_new(0, 1)
-    if fuse_ninep_init(inout br) < 0 {
-        let _ = mux_wire_write(1, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 125, 0))
-        return 1
-    }
-    let pid = sys_getpid()
-    let use_real_nix_store = stub_can_use_nix_store_dir()
-    var mountpoint = f"/tmp/back9-wedge-{pid}"
-    if use_real_nix_store == 1 {
-        mountpoint = "/nix/store"
-    }
-    let root_entries = fuse_ninep_list_dir(inout br, "")
-    var bin_path = ""
-    var lib_path = ""
-    var ei = 0
-    while ei < svec_len(root_entries) {
-        let ename = svec_get(root_entries, ei)
-        let bdir = f"{mountpoint}/{ename}/bin"
-        let ldir = f"{mountpoint}/{ename}/lib"
-        if bin_path.len() == 0 {
-            bin_path = bdir
-            lib_path = ldir
-        } else {
-            bin_path = f"{bin_path}:{bdir}"
-            lib_path = f"{lib_path}:{ldir}"
-        }
-        ei = ei + 1
-    }
-    let exec_rel = stub_resolve_wedge_rel(inout br, root_entries, cmd)
-    var exec_cmd = cmd
-    if exec_rel.len() > 0 {
-        exec_cmd = f"{mountpoint}/{exec_rel}"
-    }
-    var use_ld_so = ""
-    if use_real_nix_store == 0 && exec_rel.len() > 0 && fs_lstat_mode("/nix/store") < 0 {
-        let head = fuse_ninep_read_head(inout br, exec_rel, 4096)
-        if stub_bytes_contains_nix_store(head) == 1 {
-            use_ld_so = stub_find_nix_ld_so(inout br, mountpoint, root_entries)
-        }
-    }
     var fuse_fd = -1
     var active_tier = 2
     let has_sh = fs_lstat_mode("/bin/sh") >= 0
@@ -472,46 +141,17 @@ fn stub_run_wedge_session(exec_payload: Bytes, force_tier3: i64) -> i64
         br.local_uid = sys_getuid()
         br.local_gid = stub_current_gid()
     }
-    let env_kv = svec_new()
-    let _ = svec_push(env_kv, f"BACK9_NIX_STORE={mountpoint}")
-    let old_path = env_get("PATH")
-    if bin_path.len() > 0 {
-        if old_path.len() > 0 {
-            let _ = svec_push(env_kv, f"PATH={bin_path}:{old_path}")
-        } else {
-            let _ = svec_push(env_kv, f"PATH={bin_path}")
-        }
-    }
-    if use_real_nix_store == 0 && lib_path.len() > 0 {
-        let old_ld = env_get("LD_LIBRARY_PATH")
-        if old_ld.len() > 0 {
-            let _ = svec_push(env_kv, f"LD_LIBRARY_PATH={lib_path}:{old_ld}")
-        } else {
-            let _ = svec_push(env_kv, f"LD_LIBRARY_PATH={lib_path}")
-        }
-    }
-    let direct_args = svec_new()
-    var direct_bin = exec_cmd
-    if use_ld_so.len() > 0 {
-        direct_bin = use_ld_so
-        let _ = svec_push(direct_args, "--library-path")
-        let _ = svec_push(direct_args, lib_path)
-        let _ = svec_push(direct_args, exec_cmd)
-    }
-    var dai = 0
-    while dai < svec_len(cmd_args) {
-        let _ = svec_push(direct_args, svec_get(cmd_args, dai))
-        dai = dai + 1
-    }
     let sh_args = svec_new()
-    if fuse_fd >= 0 {
+    if has_sh {
         let _ = svec_push(sh_args, "-c")
-        let _ = svec_push(sh_args, "exec \"$@\"")
-        let _ = svec_push(sh_args, "back9-wedge")
-        let _ = svec_push(sh_args, direct_bin)
+        let _ = svec_push(sh_args, "cd \"$1\" || exit 126; shift; exec \"$@\"")
+        let _ = svec_push(sh_args, "back9-exec")
+        let _ = svec_push(sh_args, mountpoint)
+        let _ = svec_push(sh_args, cmd)
         var ai = 0
-        while ai < svec_len(direct_args) {
-            let _ = svec_push(sh_args, svec_get(direct_args, ai))
+        let an = svec_len(cmd_args)
+        while ai < an {
+            let _ = svec_push(sh_args, svec_get(cmd_args, ai))
             ai = ai + 1
         }
     }
@@ -519,19 +159,19 @@ fn stub_run_wedge_session(exec_payload: Bytes, force_tier3: i64) -> i64
     var err_fd = -1
     if use_pty == 1 {
         var ph = -1
-        if fuse_fd >= 0 {
+        if has_sh {
             trusted {
                 ph = pty_spawn("/bin/sh", sh_args, "/tmp", rows, cols)
             }
         } else {
             trusted {
-                ph = pty_spawn(direct_bin, direct_args, "/tmp", rows, cols)
+                ph = pty_spawn(cmd, cmd_args, mountpoint, rows, cols)
             }
         }
         if ph < 0 {
             if fuse_fd >= 0 {
                 let _ = stub_unmount_fuse(mountpoint, fuse_fd)
-            } else if use_real_nix_store == 0 {
+            } else {
                 let _ = stub_remove_tree(mountpoint, 0)
             }
             let _ = mux_wire_write(1, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 127, 0))
@@ -545,13 +185,13 @@ fn stub_run_wedge_session(exec_payload: Bytes, force_tier3: i64) -> i64
         br.child_in_fd = out_fd
     } else {
         var ch = -1
-        if fuse_fd >= 0 {
+        if has_sh {
             trusted {
-                ch = proc_spawn("/bin/sh", sh_args, "/tmp", env_kv)
+                ch = proc_spawn("/bin/sh", sh_args, "/tmp", svec_new())
             }
         } else {
             trusted {
-                ch = proc_spawn(direct_bin, direct_args, "/tmp", env_kv)
+                ch = proc_spawn(cmd, cmd_args, mountpoint, svec_new())
             }
         }
         if ch < 0 {
@@ -665,12 +305,502 @@ fn stub_run_wedge_session(exec_payload: Bytes, force_tier3: i64) -> i64
     if exit_code < 0 {
         exit_code = 1
     }
-    let _ = mux_wire_write(1, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), exit_code, 0))
     if fuse_fd >= 0 {
         let _ = stub_unmount_fuse(mountpoint, fuse_fd)
-    } else if use_real_nix_store == 0 {
+    } else {
         let _ = stub_remove_tree(mountpoint, 0)
     }
+    let _ = mux_wire_write(1, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), exit_code, 0))
+    return 0
+}
+
+fn stub_remove_tree(dir: Str, depth: i64) -> i64 {
+    if depth > 16 || dir.len() == 0 {
+        return 0
+    }
+    let names = fs_readdir(dir)
+    let n = svec_len(names)
+    var i = 0
+    while i < n {
+        let nm = svec_get(names, i)
+        if nm.len() > 0 && nm.eq(".") == 0 && nm.eq("..") == 0 {
+            let child = f"{dir}/{nm}"
+            let mode = fs_lstat_mode(child)
+            if mode >= 0 && mode & 61440 == 16384 {
+                let _ = stub_remove_tree(child, depth + 1)
+            } else {
+                let _ = fs_remove(child)
+            }
+        }
+        i = i + 1
+    }
+    let _ = fs_rmdir(dir)
+    return 0
+}
+
+fn stub_resolve_wedge_rel(inout br: FuseBridge, root_entries: StrVec, cmd: Str) -> Str
+    needs { SysRaw }
+{
+    if cmd.len() == 0 || str_index_of(cmd, "/") >= 0 {
+        return ""
+    }
+    var i = 0
+    let n = svec_len(root_entries)
+    while i < n {
+        let ename = svec_get(root_entries, i)
+        let bins = fuse_ninep_list_dir(inout br, f"{ename}/bin")
+        var j = 0
+        let bn = svec_len(bins)
+        while j < bn {
+            if svec_get(bins, j).eq(cmd) == 1 {
+                return f"{ename}/bin/{cmd}"
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn stub_find_nix_ld_rel(inout br: FuseBridge, root_entries: StrVec) -> Str
+    needs { SysRaw }
+{
+    var i = 0
+    let n = svec_len(root_entries)
+    while i < n {
+        let ename = svec_get(root_entries, i)
+        if ename.contains("glibc") == 1 {
+            let libs = fuse_ninep_list_dir(inout br, f"{ename}/lib")
+            var j = 0
+            let ln = svec_len(libs)
+            while j < ln {
+                let lf = svec_get(libs, j)
+                if lf.eq("ld-linux-x86-64.so.2") == 1 || lf.eq("ld-linux-aarch64.so.1") == 1 {
+                    return f"{ename}/lib/{lf}"
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn stub_bytes_contains_nix_store(buf: Bytes) -> i64 {
+    let n = bytes_len(buf)
+    if n < 16 {
+        return 0
+    }
+    if bytes_get_u8(buf, 0) != 127 || bytes_get_u8(buf, 1) != 69 || bytes_get_u8(buf, 2) != 76 || bytes_get_u8(buf, 3) != 70 {
+        return 0
+    }
+    let needle = bytes_from_str("/nix/store/")
+    let m = bytes_len(needle)
+    var i = 0
+    while i + m <= n {
+        var ok = 1
+        var j = 0
+        while j < m {
+            if bytes_get_u8(buf, i + j) != bytes_get_u8(needle, j) {
+                ok = 0
+                break
+            }
+            j = j + 1
+        }
+        if ok == 1 {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn stub_can_use_nix_store_dir() -> i64 {
+    let m = fs_lstat_mode("/nix/store")
+    if m >= 0 {
+        let entries = fs_readdir("/nix/store")
+        var real_count = 0
+        var i = 0
+        while i < svec_len(entries) {
+            let e = svec_get(entries, i)
+            if e.len() > 0 && e.eq(".") == 0 && e.eq("..") == 0 {
+                real_count = real_count + 1
+            }
+            i = i + 1
+        }
+        if real_count == 0 {
+            let probe = "/nix/store/.back9-probe"
+            let _ = fs_write_str(probe, "x")
+            if fs_lstat_mode(probe) >= 0 {
+                let _ = fs_remove(probe)
+                return 1
+            }
+        }
+        return 0
+    }
+    let mk = fs_mkdir_all("/nix/store")
+    if mk == 1 && fs_lstat_mode("/nix/store") >= 0 {
+        return 1
+    }
+    return 0
+}
+
+fn stub_create_ld_wrappers(inout br: FuseBridge, mountpoint: Str, wrap_dir: Str, ld_so: Str, lib_path: Str, root_entries: StrVec) -> i64
+    needs { SysRaw }
+{
+    if ld_so.len() == 0 || lib_path.len() == 0 {
+        return 0
+    }
+    let _ = fs_mkdir_all(wrap_dir)
+    var shebang = "/bin/sh"
+    if fs_lstat_mode("/bin/sh") < 0 {
+        let tb_sh = f"{mountpoint}/00000000000000000000000000000000-tekbox/bin/sh"
+        let link_sh = f"{wrap_dir}/.sh"
+        let _ = fs_symlink(tb_sh, link_sh)
+        shebang = link_sh
+    }
+    var count = 0
+    var i = 0
+    while i < svec_len(root_entries) {
+        let ename = svec_get(root_entries, i)
+        if ename.eq("00000000000000000000000000000000-tekbox") == 0 {
+            let bins = fuse_ninep_list_dir(inout br, f"{ename}/bin")
+            var j = 0
+            while j < svec_len(bins) {
+                let bname = svec_get(bins, j)
+                let rel = f"{ename}/bin/{bname}"
+                let head = fuse_ninep_read_head(inout br, rel, 4096)
+                if stub_bytes_contains_nix_store(head) == 1 {
+                    let wp = f"{wrap_dir}/{bname}"
+                    let body = f"#!{shebang}\nexec \"{ld_so}\" --library-path \"{lib_path}\" \"{mountpoint}/{rel}\" \"$@\"\n"
+                    let _ = fs_write_str(wp, body)
+                    if fs_lstat_mode(wp) >= 0 {
+                        let _ = fs_chmod(wp, 493)
+                        count = count + 1
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    return count
+}
+
+fn stub_cleanup_wedge_mount(mountpoint: Str, fuse_fd: i64, use_real_nix_store: i64, root_entries: StrVec, wrap_dir: Str) -> i64
+    needs { SysRaw }
+{
+    if wrap_dir.len() > 0 {
+        let _ = stub_remove_tree(wrap_dir, 0)
+    }
+    if fuse_fd >= 0 {
+        return stub_unmount_fuse(mountpoint, fuse_fd)
+    }
+    if use_real_nix_store == 0 {
+        return stub_remove_tree(mountpoint, 0)
+    }
+    var i = 0
+    while i < svec_len(root_entries) {
+        let ename = svec_get(root_entries, i)
+        if ename.len() > 0 {
+            let _ = stub_remove_tree(f"{mountpoint}/{ename}", 0)
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn stub_run_wedge_session(exec_payload: Bytes, force_tier3: i64) -> i64
+    needs { SysRaw }
+{
+    let use_pty = mux_ctl_decode_exec_pty(exec_payload)
+    let rows = mux_ctl_decode_exec_rows(exec_payload)
+    let cols = mux_ctl_decode_exec_cols(exec_payload)
+    let cmd = mux_ctl_decode_exec_cmd(exec_payload)
+    let cmd_args = mux_ctl_decode_exec_args(exec_payload)
+    var br = fuse_bridge_new(0, 1)
+    if fuse_ninep_init(inout br) < 0 {
+        let _ = mux_wire_write(1, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 125, 0))
+        return 1
+    }
+    let pid = sys_getpid()
+    let use_real_nix_store = stub_can_use_nix_store_dir()
+    var mountpoint = f"/tmp/back9-wedge-{pid}"
+    if use_real_nix_store == 1 {
+        mountpoint = "/nix/store"
+    }
+    let root_entries = fuse_ninep_list_dir(inout br, "")
+    var bin_path = ""
+    var lib_path = ""
+    var ei = 0
+    while ei < svec_len(root_entries) {
+        let ename = svec_get(root_entries, ei)
+        let bdir = f"{mountpoint}/{ename}/bin"
+        let ldir = f"{mountpoint}/{ename}/lib"
+        if bin_path.len() == 0 {
+            bin_path = bdir
+            lib_path = ldir
+        } else {
+            bin_path = f"{bin_path}:{bdir}"
+            lib_path = f"{lib_path}:{ldir}"
+        }
+        ei = ei + 1
+    }
+    let exec_rel = stub_resolve_wedge_rel(inout br, root_entries, cmd)
+    var exec_cmd = cmd
+    if exec_rel.len() > 0 {
+        exec_cmd = f"{mountpoint}/{exec_rel}"
+    }
+    var use_ld_so = ""
+    var wrap_dir = ""
+    if use_real_nix_store == 0 {
+        let nix_ld_rel = stub_find_nix_ld_rel(inout br, root_entries)
+        if nix_ld_rel.len() > 0 && fs_lstat_mode(f"/nix/store/{nix_ld_rel}") < 0 {
+            let nix_ld = f"{mountpoint}/{nix_ld_rel}"
+            if exec_rel.len() > 0 {
+                let head = fuse_ninep_read_head(inout br, exec_rel, 4096)
+                if stub_bytes_contains_nix_store(head) == 1 {
+                    use_ld_so = nix_ld
+                }
+            }
+            let cand_wrap = f"/tmp/back9-wbin-{pid}"
+            let wrapped = stub_create_ld_wrappers(inout br, mountpoint, cand_wrap, nix_ld, lib_path, root_entries)
+            if wrapped > 0 {
+                wrap_dir = cand_wrap
+                if bin_path.len() > 0 {
+                    bin_path = f"{wrap_dir}:{bin_path}"
+                } else {
+                    bin_path = wrap_dir
+                }
+            } else {
+                let _ = stub_remove_tree(cand_wrap, 0)
+            }
+        }
+    }
+    var fuse_fd = -1
+    var active_tier = 2
+    let has_sh = fs_lstat_mode("/bin/sh") >= 0
+    if force_tier3 == 0 && has_sh {
+        fuse_fd = stub_mount_fuse_private(mountpoint)
+    }
+    if fuse_fd < 0 {
+        active_tier = 3
+        let _ = fuse_materialize_9p_tree(inout br, "", mountpoint, 0)
+    } else {
+        br.local_uid = sys_getuid()
+        br.local_gid = stub_current_gid()
+    }
+    let env_kv = svec_new()
+    let _ = svec_push(env_kv, f"BACK9_NIX_STORE={mountpoint}")
+    let old_path = env_get("PATH")
+    var eff_path = old_path
+    if bin_path.len() > 0 {
+        if old_path.len() > 0 {
+            eff_path = f"{bin_path}:{old_path}"
+        } else {
+            eff_path = bin_path
+        }
+        let _ = svec_push(env_kv, f"PATH={eff_path}")
+    }
+    var workdir = "/tmp"
+    if fs_lstat_mode("/tmp") < 0 {
+        workdir = "/"
+    }
+    let direct_args = svec_new()
+    var direct_bin = exec_cmd
+    if use_ld_so.len() > 0 {
+        direct_bin = use_ld_so
+        let _ = svec_push(direct_args, "--library-path")
+        let _ = svec_push(direct_args, lib_path)
+        let _ = svec_push(direct_args, exec_cmd)
+    }
+    var dai = 0
+    while dai < svec_len(cmd_args) {
+        let _ = svec_push(direct_args, svec_get(cmd_args, dai))
+        dai = dai + 1
+    }
+    let sh_args = svec_new()
+    if fuse_fd >= 0 {
+        let _ = svec_push(sh_args, "-c")
+        let _ = svec_push(sh_args, "exec \"$@\"")
+        let _ = svec_push(sh_args, "back9-wedge")
+        let _ = svec_push(sh_args, direct_bin)
+        var ai = 0
+        while ai < svec_len(direct_args) {
+            let _ = svec_push(sh_args, svec_get(direct_args, ai))
+            ai = ai + 1
+        }
+    }
+    let pty_sh_args = svec_new()
+    var pty_sh_bin = ""
+    if use_pty == 1 {
+        let tb_cand = f"{mountpoint}/00000000000000000000000000000000-tekbox/bin/tekbox"
+        if fuse_fd >= 0 {
+            pty_sh_bin = "/bin/sh"
+        } else if fs_lstat_mode(tb_cand) >= 0 {
+            pty_sh_bin = tb_cand
+            let _ = svec_push(pty_sh_args, "sh")
+        } else if has_sh {
+            pty_sh_bin = "/bin/sh"
+        }
+        if pty_sh_bin.len() > 0 {
+            let _ = svec_push(pty_sh_args, "-c")
+            let _ = svec_push(pty_sh_args, "export BACK9_NIX_STORE=\"$1\" PATH=\"$2\"; shift 2; exec \"$@\"")
+            let _ = svec_push(pty_sh_args, "back9-wedge")
+            let _ = svec_push(pty_sh_args, mountpoint)
+            let _ = svec_push(pty_sh_args, eff_path)
+            let _ = svec_push(pty_sh_args, direct_bin)
+            var pai = 0
+            while pai < svec_len(direct_args) {
+                let _ = svec_push(pty_sh_args, svec_get(direct_args, pai))
+                pai = pai + 1
+            }
+        }
+    }
+    var out_fd = -1
+    var err_fd = -1
+    if use_pty == 1 {
+        var ph = -1
+        if pty_sh_bin.len() > 0 {
+            trusted {
+                ph = pty_spawn(pty_sh_bin, pty_sh_args, workdir, rows, cols)
+            }
+        } else {
+            trusted {
+                ph = pty_spawn(direct_bin, direct_args, workdir, rows, cols)
+            }
+        }
+        if ph < 0 {
+            let _ = stub_cleanup_wedge_mount(mountpoint, fuse_fd, use_real_nix_store, root_entries, wrap_dir)
+            let _ = mux_wire_write(1, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 127, 0))
+            return 1
+        }
+        br.child_pty_h = ph
+        trusted {
+            out_fd = pty_master_fd(ph)
+            let _ = fd_set_nonblocking(out_fd, 1)
+        }
+        br.child_in_fd = out_fd
+    } else {
+        var ch = -1
+        if fuse_fd >= 0 {
+            trusted {
+                ch = proc_spawn("/bin/sh", sh_args, workdir, env_kv)
+            }
+        } else {
+            trusted {
+                ch = proc_spawn(direct_bin, direct_args, workdir, env_kv)
+            }
+        }
+        if ch < 0 {
+            let _ = stub_cleanup_wedge_mount(mountpoint, fuse_fd, use_real_nix_store, root_entries, wrap_dir)
+            let _ = mux_wire_write(1, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 127, 0))
+            return 1
+        }
+        br.child_proc_h = ch
+        trusted {
+            br.child_in_fd = proc_stdin_fd(ch)
+            out_fd = proc_stdout_fd(ch)
+            err_fd = proc_stderr_fd(ch)
+            let _ = fd_set_nonblocking(out_fd, 1)
+            let _ = fd_set_nonblocking(err_fd, 1)
+        }
+    }
+    let ack = mux_ctl_encode_exec_ack(active_tier, mountpoint)
+    let _ = mux_wire_write(1, 0, mux_kind_control(), mux_flag_ack(), ack)
+    var out_open = 1
+    var err_open = 0
+    if err_fd >= 0 {
+        err_open = 1
+    }
+    var exit_code = -2
+    while true {
+        var did_work = 0
+        if fuse_fd >= 0 && sys_poll_fd(fuse_fd, 0) == 1 {
+            let _ = stub_drain_fuse_once(inout br, fuse_fd)
+            did_work = 1
+        }
+        if out_open == 1 {
+            var chunk = bytes_new()
+            trusted {
+                chunk = fd_read(out_fd, 32768)
+            }
+            if bytes_len(chunk) > 0 {
+                let _ = mux_wire_write(1, 2, mux_kind_stdio(), 0, chunk)
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    out_open = 0
+                }
+            }
+        }
+        if err_open == 1 {
+            var echunk = bytes_new()
+            trusted {
+                echunk = fd_read(err_fd, 32768)
+            }
+            if bytes_len(echunk) > 0 {
+                let _ = mux_wire_write(1, 2, mux_kind_stdio(), mux_flag_stderr(), echunk)
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    err_open = 0
+                }
+            }
+        }
+        if br.mux_eof == 0 && sys_poll_fd(0, 0) == 1 {
+            let mf = mux_wire_read_raw(0)
+            if mux_frame_ok(mf) == 0 {
+                br.mux_eof = 1
+            } else {
+                let _ = fuse_dispatch_interleaved(inout br, mf)
+                did_work = 1
+            }
+        }
+        if exit_code == -2 {
+            if br.child_pty_h >= 0 {
+                trusted {
+                    exit_code = pty_try_wait(br.child_pty_h)
+                }
+            } else if br.child_proc_h >= 0 {
+                trusted {
+                    exit_code = proc_try_wait(br.child_proc_h)
+                }
+            }
+        }
+        if exit_code != -2 && out_open == 0 && err_open == 0 {
+            break
+        }
+        if exit_code != -2 && br.child_pty_h >= 0 && did_work == 0 {
+            break
+        }
+        if br.mux_eof == 1 && exit_code != -2 {
+            break
+        }
+        if did_work == 0 {
+            if fuse_fd >= 0 {
+                if sys_poll_fd(fuse_fd, 2) == 1 {
+                    let _ = stub_drain_fuse_once(inout br, fuse_fd)
+                }
+            } else {
+                let _ = sys_poll_fd(0, 2)
+            }
+        }
+    }
+    if br.child_pty_h >= 0 {
+        trusted {
+            let _ = pty_wait(br.child_pty_h)
+        }
+    } else if br.child_proc_h >= 0 {
+        let _ = proc_wait(br.child_proc_h)
+    }
+    if exit_code < 0 {
+        exit_code = 1
+    }
+    let _ = stub_cleanup_wedge_mount(mountpoint, fuse_fd, use_real_nix_store, root_entries, wrap_dir)
+    let _ = mux_wire_write(1, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), exit_code, 0))
     return 0
 }
 
@@ -731,7 +861,349 @@ fn stub_run_hook_session(first_frame: Bytes) -> i64
     return 0
 }
 
-fn stub_serve_stdio_dispatch(mode: Str, force_tier3: i64) -> i64
+fn stub_run_chip_session(first_frame: Bytes, default_root: Str) -> i64
+    needs { SysRaw }
+{
+    var eff_root = default_root
+    var read_only = 0
+    let fkind = mux_frame_kind(first_frame)
+    let fpayload = mux_frame_payload(first_frame)
+    var handled_first = 0
+    if fkind == mux_kind_control() && mux_ctl_op(fpayload) == mux_op_handshake() {
+        let spec = bytes_to_str(bytes_slice(fpayload, 1, bytes_len(fpayload)))
+        let r0 = str_split_get(spec, "\n", 0).trim()
+        if r0.len() > 0 {
+            eff_root = r0
+        }
+        if str_split_count(spec, "\n") > 1 {
+            read_only = str_to_i64(str_split_get(spec, "\n", 1).trim(), 0)
+        }
+        handled_first = 1
+    }
+    if str_starts_with(eff_root, "/") == 1 {
+        let p1 = f"/proc/1/root{eff_root}"
+        if fs_lstat_mode("/back9-stub") >= 0 && fs_lstat_mode(p1) >= 0 {
+            eff_root = p1
+        } else if fs_lstat_mode(eff_root) < 0 && fs_lstat_mode(p1) >= 0 {
+            eff_root = p1
+        }
+    }
+    let srv = ninep_server_new(eff_root, read_only, "")
+    if handled_first == 1 {
+        let ack = bytes_from_str(f"chip:ok:{eff_root}")
+        let _ = mux_wire_write(1, 0, mux_kind_control(), mux_flag_ack(), ack)
+    } else if fkind == mux_kind_ninep() {
+        let resp = ninep_handle_frame(srv, fpayload)
+        let _ = mux_wire_write(1, mux_frame_stream_id(first_frame), mux_kind_ninep(), 0, resp)
+    }
+    while true {
+        let mf = mux_wire_read_raw(0)
+        if mux_frame_ok(mf) == 0 {
+            break
+        }
+        let k = mux_frame_kind(mf)
+        let p = mux_frame_payload(mf)
+        if k == mux_kind_control() && mux_ctl_op(p) == mux_op_exit() {
+            break
+        }
+        if k == mux_kind_ninep() {
+            let resp = ninep_handle_frame(srv, p)
+            let _ = mux_wire_write(1, mux_frame_stream_id(mf), mux_kind_ninep(), 0, resp)
+        }
+    }
+    return 0
+}
+
+fn stub_slice_peek_http(cfd: i64) -> Bytes
+    needs { SysRaw }
+{
+    let acc = bytes_new()
+    var tries = 0
+    while tries < 40 && bytes_len(acc) < 16384 {
+        if sys_poll_fd(cfd, 5) == 1 {
+            var chunk = bytes_new()
+            trusted {
+                chunk = fd_read(cfd, 4096)
+            }
+            if bytes_len(chunk) > 0 {
+                let _ = bytes_push_bytes(acc, chunk)
+                if slice_header_end(acc) > 0 {
+                    break
+                }
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    break
+                }
+            }
+        } else if bytes_len(acc) > 0 {
+            break
+        }
+        tries = tries + 1
+    }
+    return acc
+}
+
+struct SliceStubState {
+    cli_sock: Map<i64, i64>,
+    cli_fd: Map<i64, i64>,
+    cli_mode: Map<i64, i64>,
+    cli_rd_open: Map<i64, i64>,
+    fb_sock: Map<i64, i64>,
+    fb_fd: Map<i64, i64>,
+    conn_ids: Vec<i64>,
+}
+
+fn stub_slice_close_conn(inout st: SliceStubState, cid: i64) -> i64 {
+    let cs = map_get(st.cli_sock, cid, -1)
+    if cs >= 0 {
+        let _ = net_close(cs)
+        let _ = map_del(st.cli_sock, cid)
+    }
+    let _ = map_del(st.cli_fd, cid)
+    let _ = map_del(st.cli_mode, cid)
+    let _ = map_del(st.cli_rd_open, cid)
+    let fs = map_get(st.fb_sock, cid, -1)
+    if fs >= 0 {
+        let _ = net_close(fs)
+        let _ = map_del(st.fb_sock, cid)
+    }
+    let _ = map_del(st.fb_fd, cid)
+    return 0
+}
+
+fn stub_run_slice_session(first_frame: Bytes) -> i64
+    needs { SysRaw }
+{
+    var listen_addr = "0.0.0.0:8080"
+    var fallback_addr = ""
+    var header_spec = ""
+    var mirror = 0
+    let fkind = mux_frame_kind(first_frame)
+    let fpayload = mux_frame_payload(first_frame)
+    if fkind == mux_kind_control() && mux_ctl_op(fpayload) == mux_op_handshake() {
+        let spec = bytes_to_str(bytes_slice(fpayload, 1, bytes_len(fpayload)))
+        let l0 = str_split_get(spec, "\n", 0).trim()
+        if l0.len() > 0 {
+            listen_addr = l0
+        }
+        if str_split_count(spec, "\n") > 1 {
+            fallback_addr = str_split_get(spec, "\n", 1).trim()
+        }
+        if str_split_count(spec, "\n") > 2 {
+            header_spec = str_split_get(spec, "\n", 2).trim()
+        }
+        if str_split_count(spec, "\n") > 3 {
+            mirror = str_to_i64(str_split_get(spec, "\n", 3).trim(), 0)
+        }
+    }
+    let lhost = slice_parse_host_port_host(listen_addr, "0.0.0.0")
+    let lport = slice_parse_host_port_port(listen_addr)
+    let listener = net_tcp_listen(lhost, lport, 128)
+    if listener < 0 {
+        let err_ack = bytes_from_str(f"slice:err:listen:{lhost}:{lport}")
+        let _ = mux_wire_write(1, 0, mux_kind_control(), mux_flag_ack(), err_ack)
+        return 1
+    }
+    let bound_port = net_tcp_port(listener)
+    let lfd = net_socket_fd(listener)
+    let ack = bytes_from_str(f"slice:ok:{bound_port}")
+    let _ = mux_wire_write(1, 0, mux_kind_control(), mux_flag_ack(), ack)
+    let fb_host = slice_parse_host_port_host(fallback_addr, "127.0.0.1")
+    let fb_port = slice_parse_host_port_port(fallback_addr)
+    var st = SliceStubState { cli_sock: map_new(), cli_fd: map_new(), cli_mode: map_new(), cli_rd_open: map_new(), fb_sock: map_new(), fb_fd: map_new(), conn_ids: vec_new() }
+    var next_cid = 1
+    while true {
+        var did_work = 0
+        if sys_poll_fd(lfd, 0) == 1 {
+            let cs = net_tcp_accept(listener, 0)
+            if cs >= 0 {
+                let cfd = net_socket_fd(cs)
+                trusted {
+                    let _ = fd_set_nonblocking(cfd, 1)
+                }
+                let cid = next_cid
+                next_cid = next_cid + 1
+                var init_buf = bytes_new()
+                var want_intercept = 1
+                if header_spec.len() > 0 {
+                    init_buf = stub_slice_peek_http(cfd)
+                    want_intercept = slice_match_http_header(init_buf, header_spec)
+                }
+                var mode = 1
+                if want_intercept == 0 {
+                    mode = 2
+                } else if mirror == 1 && fb_port > 0 {
+                    mode = 3
+                }
+                if mode == 2 || mode == 3 {
+                    if fb_port <= 0 {
+                        let _ = net_close(cs)
+                    } else {
+                        let fs = net_tcp_connect(fb_host, fb_port, 3000)
+                        if fs < 0 {
+                            let _ = net_close(cs)
+                        } else {
+                            let ffd = net_socket_fd(fs)
+                            trusted {
+                                let _ = fd_set_nonblocking(ffd, 1)
+                            }
+                            if bytes_len(init_buf) > 0 {
+                                trusted {
+                                    let _ = fd_write_all(ffd, init_buf)
+                                }
+                            }
+                            let _ = map_set(st.cli_sock, cid, cs)
+                            let _ = map_set(st.cli_fd, cid, cfd)
+                            let _ = map_set(st.cli_mode, cid, mode)
+                            let _ = map_set(st.cli_rd_open, cid, 1)
+                            let _ = map_set(st.fb_sock, cid, fs)
+                            let _ = map_set(st.fb_fd, cid, ffd)
+                            let _ = vec_push(st.conn_ids, cid)
+                            if mode == 3 {
+                                let _ = mux_wire_write(1, cid, mux_kind_tcp(), mux_tcp_open(), init_buf)
+                            }
+                        }
+                    }
+                } else {
+                    let _ = map_set(st.cli_sock, cid, cs)
+                    let _ = map_set(st.cli_fd, cid, cfd)
+                    let _ = map_set(st.cli_mode, cid, 1)
+                    let _ = map_set(st.cli_rd_open, cid, 1)
+                    let _ = vec_push(st.conn_ids, cid)
+                    let _ = mux_wire_write(1, cid, mux_kind_tcp(), mux_tcp_open(), init_buf)
+                }
+                did_work = 1
+            }
+        }
+        if sys_poll_fd(0, 0) == 1 {
+            let mf = mux_wire_read_raw(0)
+            if mux_frame_ok(mf) == 0 {
+                break
+            }
+            let k = mux_frame_kind(mf)
+            let p = mux_frame_payload(mf)
+            if k == mux_kind_control() && mux_ctl_op(p) == mux_op_exit() {
+                break
+            }
+            if k == mux_kind_tcp() {
+                let cid = mux_frame_stream_id(mf)
+                let fl = mux_frame_flags(mf)
+                let cm = map_get(st.cli_mode, cid, 0)
+                if cm == 1 {
+                    let cfd = map_get(st.cli_fd, cid, -1)
+                    let cs = map_get(st.cli_sock, cid, -1)
+                    if bytes_len(p) > 0 && cfd >= 0 {
+                        trusted {
+                            let _ = fd_write_all(cfd, p)
+                        }
+                    }
+                    if fl & mux_tcp_rst() != 0 {
+                        let _ = stub_slice_close_conn(inout st, cid)
+                    } else if fl & mux_tcp_eof() != 0 {
+                        if cs >= 0 {
+                            let _ = net_shutdown_write(cs)
+                        }
+                        if map_get(st.cli_rd_open, cid, 0) == 0 {
+                            let _ = stub_slice_close_conn(inout st, cid)
+                        }
+                    }
+                }
+                did_work = 1
+            }
+        }
+        var ci = 0
+        let cn = vec_len(st.conn_ids)
+        while ci < cn {
+            let cid = vec_get(st.conn_ids, ci)
+            let cm = map_get(st.cli_mode, cid, 0)
+            if cm > 0 {
+                if map_get(st.cli_rd_open, cid, 0) == 1 {
+                    let cfd = map_get(st.cli_fd, cid, -1)
+                    if cfd >= 0 {
+                        var chunk = bytes_new()
+                        trusted {
+                            chunk = fd_read(cfd, 16384)
+                        }
+                        if bytes_len(chunk) > 0 {
+                            if cm == 1 {
+                                let _ = mux_wire_write(1, cid, mux_kind_tcp(), 0, chunk)
+                            } else if cm == 2 {
+                                let ffd = map_get(st.fb_fd, cid, -1)
+                                if ffd >= 0 {
+                                    trusted {
+                                        let _ = fd_write_all(ffd, chunk)
+                                    }
+                                }
+                            } else if cm == 3 {
+                                let ffd = map_get(st.fb_fd, cid, -1)
+                                if ffd >= 0 {
+                                    trusted {
+                                        let _ = fd_write_all(ffd, chunk)
+                                    }
+                                }
+                                let _ = mux_wire_write(1, cid, mux_kind_tcp(), 0, chunk)
+                            }
+                            did_work = 1
+                        } else {
+                            let e = sys_last_errno()
+                            if e != 11 && e != 35 {
+                                let _ = map_set(st.cli_rd_open, cid, 0)
+                                if cm == 1 {
+                                    let _ = mux_wire_write(1, cid, mux_kind_tcp(), mux_tcp_eof(), bytes_new())
+                                } else {
+                                    let fs = map_get(st.fb_sock, cid, -1)
+                                    if fs >= 0 {
+                                        let _ = net_shutdown_write(fs)
+                                    }
+                                    if cm == 3 {
+                                        let _ = mux_wire_write(1, cid, mux_kind_tcp(), mux_tcp_eof(), bytes_new())
+                                    }
+                                }
+                                did_work = 1
+                            }
+                        }
+                    }
+                }
+                if cm == 2 || cm == 3 {
+                    let ffd = map_get(st.fb_fd, cid, -1)
+                    let cfd = map_get(st.cli_fd, cid, -1)
+                    if ffd >= 0 && cfd >= 0 {
+                        var fchunk = bytes_new()
+                        trusted {
+                            fchunk = fd_read(ffd, 16384)
+                        }
+                        if bytes_len(fchunk) > 0 {
+                            trusted {
+                                let _ = fd_write_all(cfd, fchunk)
+                            }
+                            did_work = 1
+                        } else {
+                            let e = sys_last_errno()
+                            if e != 11 && e != 35 {
+                                let _ = stub_slice_close_conn(inout st, cid)
+                                did_work = 1
+                            }
+                        }
+                    }
+                }
+            }
+            ci = ci + 1
+        }
+        if did_work == 0 {
+            let _ = sys_poll_fd(0, 1)
+        }
+    }
+    var ci = 0
+    while ci < vec_len(st.conn_ids) {
+        let _ = stub_slice_close_conn(inout st, vec_get(st.conn_ids, ci))
+        ci = ci + 1
+    }
+    let _ = net_close(listener)
+    return 0
+}
+
+fn stub_serve_stdio_dispatch(mode: Str, force_tier3: i64, root_dir: Str) -> i64
     needs { SysRaw }
 {
     let first = mux_wire_read_raw(0)
@@ -740,6 +1212,12 @@ fn stub_serve_stdio_dispatch(mode: Str, force_tier3: i64) -> i64
     }
     let fkind = mux_frame_kind(first)
     let fpayload = mux_frame_payload(first)
+    if mode.eq("chip") == 1 {
+        return stub_run_chip_session(first, root_dir)
+    }
+    if mode.eq("slice") == 1 {
+        return stub_run_slice_session(first)
+    }
     if mode.eq("hook") == 1 && (fkind == mux_kind_net_l3() || fkind == mux_kind_control() && mux_ctl_op(fpayload) == mux_op_handshake()) {
         return stub_run_hook_session(first)
     }
@@ -747,7 +1225,7 @@ fn stub_serve_stdio_dispatch(mode: Str, force_tier3: i64) -> i64
         if mode.eq("wedge") == 1 {
             return stub_run_wedge_session(fpayload, force_tier3)
         }
-        return stub_run_fore_session(fpayload)
+        return stub_run_fore_session(fpayload, force_tier3)
     }
     let _ = mux_wire_write(1, mux_frame_stream_id(first), fkind, mux_frame_flags(first) | mux_flag_ack(), fpayload)
     while true {
@@ -769,13 +1247,13 @@ fn stub_serve_stdio_dispatch(mode: Str, force_tier3: i64) -> i64
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("back9-stub", "0.2.0", "Tiny static remote sidecar for fore, wedge, and hook")
+    let app = cli_new("back9-stub", "0.2.1", "Tiny static remote sidecar for fore, wedge, hook, chip, and slice")
     let _ = cli_opt(app, "mode", "m", "Operating mode", "fore")
-    let _ = cli_choices(app, "mode", "fore,wedge,hook")
+    let _ = cli_choices(app, "mode", "fore,wedge,hook,chip,slice")
     let _ = cli_env(app, "mode", "BACK9_MODE")
     let _ = cli_path_opt(app, "root", "r", "Root directory to serve", cwd_str())
     let _ = cli_flag(app, "stdio", "s", "Serve binary back9-mux directly on stdin/stdout")
-    let _ = cli_flag(app, "tier3", "3", "Force Tier-3 zero-privilege 9P closure materialization in wedge mode")
+    let _ = cli_flag(app, "tier3", "3", "Force Tier-3 zero-privilege 9P2000.L materialization in fore and wedge modes")
     let m = cli_parse(app)
     if cli_handled(m) != 0 {
         return cli_exit_code(m)
@@ -784,7 +1262,7 @@ pub fn main() -> i64
     let root_dir = cli_get(m, "root")
     let force_tier3 = cli_has(m, "tier3")
     if cli_has(m, "stdio") == 1 {
-        return stub_serve_stdio_dispatch(mode, force_tier3)
+        return stub_serve_stdio_dispatch(mode, force_tier3, root_dir)
     }
     let ok = stub_probe_capabilities()
     let pid = sys_getpid()
@@ -798,7 +1276,7 @@ pub fn main() -> i64
     let pong = mux_tcp_roundtrip(mux_port, 0, 0, ping)
     let _ = mux_tcp_stop(mux_srv)
     if ok == 1 && pong.to_str().contains(f"stub:{mode}") == 1 {
-        let _ = str_print(f"back9-stub: ready (modes: fore, wedge, hook; active={mode}, pid={pid}, mount_tier={tier}, root={root_dir})")
+        let _ = str_print(f"back9-stub: ready (modes: fore, wedge, hook, chip, slice; active={mode}, pid={pid}, mount_tier={tier}, root={root_dir})")
         return 0
     }
     return 1

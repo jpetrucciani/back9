@@ -4,17 +4,21 @@
 
 ## Which Tool Should I Reach For?
 
-| What you want to do                                                    | Tool                  | What stays local                     | What runs remote                              | Replaces                                          |
-| ---------------------------------------------------------------------- | --------------------- | ------------------------------------ | --------------------------------------------- | ------------------------------------------------- |
-| Run a GPU job, build, or Linux test suite against your local `$PWD`    | **[`fore`](/fore)**   | Editor, git repo, SSH keys, `$PWD`   | CPU/RAM/GPU command inside rootless FUSE view | `rsync`, Mutagen, VS Code Remote, remote git WIP  |
-| Bring local Nix tools (`strace`, `rg`, `tcpdump`, `gdb`) to a pod/host | **[`wedge`](/wedge)** | Your `/nix/store` (closure-filtered) | Command inside K8s pod or bare Linux SSH host | Debug container rebuilds, installing Nix on prod  |
-| Let one local command (`psql`, `curl`, `pytest`) use a remote network  | **[`hook`](/hook)**   | The command, your scripts & configs  | Unprivileged TCP/UDP/DNS egress on pod/host   | `kubectl port-forward` chains, VPNs, Telepresence |
+| What you want to do                                                          | Tool                        | What stays local                     | What runs remote                                         | Replaces                                          |
+| ---------------------------------------------------------------------------- | --------------------------- | ------------------------------------ | -------------------------------------------------------- | ------------------------------------------------- |
+| Run a GPU job, build, or Linux test suite against your local `$PWD`          | **[`fore`](/fore)**         | Editor, git repo, SSH keys, `$PWD`   | CPU/RAM/GPU command inside rootless FUSE view            | `rsync`, Mutagen, VS Code Remote, remote git WIP  |
+| Bring local Nix tools + `tekbox` (`strace`, `rg`, `tcpdump`, `gdb`) anywhere | **[`wedge`](/wedge)**       | Your `/nix/store` (closure-filtered) | Command in K8s pod, Docker/Podman container, or SSH host | Debug container rebuilds, installing Nix on prod  |
+| Let one local command (`psql`, `curl`, `pytest`) use a remote network        | **[`hook`](/hook)**         | The command, your scripts & configs  | Unprivileged TCP/UDP/DNS egress on pod/host              | `kubectl port-forward` chains, VPNs, Telepresence |
+| Mount a remote pod, PVC, container, or SSH dir locally (or `--pull`)         | **[`chip`](/chip)**         | Your `rg`, `sqlite3`, `$EDITOR`      | Confined `9P2000.L` server (`--ro` optional, zero `tar`) | `kubectl cp`, ad-hoc PVC debug pods, `sshfs`      |
+| Route or mirror inbound pod/container/SSH traffic to `localhost:<port>`      | **[`slice`](/slice)**       | Your local dev server on `:3000`     | Zero-priv TCP/HTTP proxy (`--header` + `--mirror`)       | Telepresence intercepts, mirrord, Envoy sidecars  |
+| Browse K8s pods, logs, ConfigMaps & decoded Secrets as local files           | **[`fairway`](/fairway)**   | Your `ls`, `cat`, `rg`, `jq`         | Built-in HTTPS/mTLS K8s API reads (zero `kubectl`)       | `kubectl get/describe/logs` boilerplate           |
+| Tail logs, inspect `ps`, or `exec` across a label selector or Docker group   | **[`scramble`](/scramble)** | Color-tagged `[pod]` terminal output | Parallel K8s REST/WebSocket or Docker/Podman fan-out     | `stern`, `kubectl-foreach`, shell `for` loops     |
 
 ---
 
 ## `fore` — Remote Compute, Local Filesystem
 
-Reach for `fore` whenever your source tree lives on your laptop/workstation, but the **CPU, RAM, GPU, or Linux kernel** you need is on another machine reachable via `ssh`.
+Reach for `fore` whenever your source tree lives on your laptop/workstation, but the **CPU, RAM, GPU, Linux kernel, or container/pod runtime** you need is on a remote SSH host, Kubernetes pod (`k8s://`), or Docker/Podman container (`docker://`, `podman://`).
 
 ### Train or Benchmark on a Remote GPU Box
 
@@ -61,9 +65,9 @@ fore jacobi@hpc-node --push-stub ./back9-stub --mount "$PWD" -- ./run-sim
 
 ---
 
-## `wedge` — Bring `/nix/store` Tools Anywhere
+## `wedge` — Bring `/nix/store` & `tekbox` Anywhere
 
-Reach for `wedge` whenever a running **Kubernetes pod** (including literal `FROM scratch` or distroless containers) or a **bare Linux SSH host** lacks the debugging or CLI tools you already have in your local `/nix/store`.
+Reach for `wedge` whenever a running **Kubernetes pod** (including literal `FROM scratch` or distroless containers), **Docker or Podman container**, or **bare Linux SSH host** lacks the debugging or CLI tools you already have in your local `/nix/store`.
 
 ### Debug a Live `FROM scratch` or Distroless Pod Without Restarting It
 
@@ -85,6 +89,21 @@ wedge k8s://prod/worker-2 --nix '{ pkgs }: [ pkgs.sqlite pkgs.jq pkgs.ripgrep ]'
 By default, `wedge` connects straight to your Kubernetes API server over built-in TLS 1.3 / mTLS (`$KUBECONFIG` or `~/.kube/config`) with zero `kubectl` dependency. If your kubeconfig uses a dynamic `exec` credential helper (e.g. EKS or GKE), pass `--kubectl` to tunnel over `kubectl exec -i` instead. Pass `--no-tekbox` if you want to skip `tekbox` injection.
 :::
 
+### Debug Any Running Docker or Podman Container
+
+Inspect a local or CI Docker/Podman container — even minimal Alpine, distroless, `--read-only`, or `FROM scratch` images — with `tekbox` and your local Nix tools:
+
+```bash
+# Interactive `tekbox sh` + extra Nix tools inside the container's own mount/PID/net namespaces:
+wedge docker://my-api -p jq,ripgrep,sqlite
+
+# One-shot command (auto-infers `jq` from your host $PATH, cleans up /nix/store on exit):
+wedge podman://my-worker -- jq . /app/state.json
+
+# Hardened `--read-only` or `FROM scratch` container (auto-falls back to sidecar sharing PID + net):
+wedge docker://scratch-service --sidecar --nix '{ pkgs }: [ pkgs.strace pkgs.tcpdump ]'
+```
+
 ### Bring Your Nix Tools & `tekbox` to Any Bare Linux SSH Host
 
 SSH onto a stripped Ubuntu, Debian, Alpine, or RHEL server without installing Nix or mutating the host:
@@ -102,7 +121,7 @@ wedge bare-ubuntu --nix ./debug-tools.nix
 
 - **Closure isolation:** `wedge` resolves the transitive closure (`nix-store -qR`) and configures its read-only `9P2000.L` server to serve _only_ those top-level store entries. Sibling paths in your local `/nix/store` return `ENOENT`, and writes return `EROFS`.
 - **Native `/nix/store` inside pods:** The published `FROM scratch` `ghcr.io/jpetrucciani/back9-stub:v<version>` image pre-creates empty `/tmp` and `/nix/store` directories, so `back9-stub` mounts (Tier 2 `/dev/fuse`) or materializes (Tier 3 zero-priv 9P) directly at `/nix/store` with **zero `/bin/sh` and zero `/bin/rm`**.
-- **Unprivileged non-Nix SSH hosts:** When `/` is read-only and `/nix/store` doesn't exist, `back9-stub` mounts at `/tmp/back9-wedge-<pid>`, detects dynamically linked Nix ELFs over 9P, and transparently launches them via the closure's own `ld-linux` + `LD_LIBRARY_PATH` — no root and no `patchelf` needed.
+- **Unprivileged non-Nix SSH hosts & non-root containers:** When `/` is read-only and `/nix/store` doesn't exist, `back9-stub` mounts in `/tmp/back9-wedge-<pid>` and generates per-binary `ld-linux --library-path` wrappers under `/tmp/back9-wbin-<pid>` — leaving host `LD_LIBRARY_PATH` untouched so host binaries never clash with Nix's glibc.
 
 ---
 
@@ -152,9 +171,88 @@ hook jacobi@eu-bastion -- curl -fsS https://ifconfig.me
 
 ---
 
+## `chip` — Mount Remote Pods, Containers & SSH Dirs Locally
+
+Reach for `chip` whenever you want to inspect, search, query, or pull files from a running **Kubernetes pod** (including `FROM scratch` pods where `kubectl cp` fails due to missing `tar`), **Docker/Podman container**, or **SSH host** using your local tools:
+
+```bash
+# Search a FROM scratch pod's logs read-only with local ripgrep:
+chip --ro k8s://prod/api-0:/var/log -- rg "timeout" .
+
+# Query a live SQLite DB inside a pod or Docker container:
+chip --ro k8s://prod/worker-0:/data -- sqlite3 jobs.db "SELECT count(*) FROM jobs;"
+chip docker://my-api:/app -- rg "TODO" .
+
+# Pull a directory tree without FUSE or tar (works on macOS too):
+chip k8s://prod/api-0:/var/log/app --pull ./prod-logs
+```
+
+---
+
+## `slice` — Intercept or Mirror Inbound Traffic to `localhost`
+
+Reach for `slice` whenever you want inbound requests hitting a remote **Kubernetes pod**, **Docker/Podman container**, or **SSH host** routed straight to your local dev server on `localhost:<port>` — with zero cluster-side traffic-manager daemon:
+
+```bash
+# Full TCP intercept (HTTP, gRPC, raw TCP):
+slice k8s://staging/api-0 9080:3000
+slice docker://my-gateway 9080:3000
+
+# Personal HTTP header intercept (only X-Dev: jacobi hits your laptop; everything else goes to --fallback):
+slice k8s://staging/api-0 9080:3000 --header "X-Dev: jacobi" --fallback 127.0.0.1:8080
+
+# Live traffic mirroring (caller gets --fallback response; laptop receives a live shadow copy):
+slice k8s://prod/api-0 9080:3000 --mirror --fallback 127.0.0.1:8080
+```
+
+---
+
+## `fairway` — Browse Kubernetes as a Plan 9 `/k8s` Tree
+
+Reach for `fairway` whenever you want to grep across every pod's logs in a namespace, diff ConfigMaps, or inspect base64-decoded Secrets using ordinary Unix tools:
+
+```bash
+# Search every pod's logs in prod with local ripgrep:
+fairway -n prod -- sh -c 'rg "ERROR|timeout" namespaces/prod/pods/*/logs'
+
+# Inspect a ConfigMap or decoded Secret directly with cat:
+fairway -n prod -- cat namespaces/prod/configmaps/api-cfg/config.yaml
+fairway -n prod -- cat namespaces/prod/secrets/db-creds/password
+
+# Export a zero-FUSE snapshot on macOS:
+fairway -n prod --no-secrets --snapshot ./prod-dump
+```
+
+---
+
+## `scramble` — Selector-Wide Multi-Pod & Container Fan-Out
+
+Reach for `scramble` whenever you want `ps`, color-tagged `logs -f`, or `exec` across every replica matching a Kubernetes label selector or Docker/Podman filter — with zero `kubectl` and zero `stern`:
+
+```bash
+scramble ps k8s://prod/app=api
+scramble logs k8s://prod/app=api --tail 100 -f
+scramble exec k8s://prod/app=api -- cat /proc/loadavg
+scramble exec docker://worker -- hostname
+```
+
+---
+
 ## Composing Tools Together
 
-### Live Production Incident Triage (`hook` + `wedge`)
+### Replace Telepresence With Zero Cluster-Side Daemon (`hook` + `slice`)
+
+Run your service locally with full outbound access to cluster CoreDNS, ClusterIPs, and private DBs (`hook`) while routing only your `X-Dev` inbound staging requests straight to `localhost:3000` (`slice`):
+
+```bash
+# Terminal 1 — outbound cluster network for your local dev server:
+hook k8s://staging/api-0 -- cargo run
+
+# Terminal 2 — inbound header-filtered intercept to localhost:3000:
+slice k8s://staging/api-0 9080:3000 --header "X-Dev: jacobi" --fallback 127.0.0.1:8080
+```
+
+### Live Production Incident Triage (`hook` + `wedge` + `chip`)
 
 In terminal 1, reproduce an internal gRPC/HTTP failure directly from your laptop against the cluster network:
 
@@ -168,6 +266,12 @@ In terminal 2, watch live syscalls inside the `FROM scratch` payments pod withou
 wedge k8s://prod/payments-0 -- strace -p 1 -e trace=network
 ```
 
+In terminal 3, search the pod's log directory read-only with local ripgrep (zero `tar`):
+
+```bash
+chip --ro k8s://prod/payments-0:/var/log -- rg "timeout" .
+```
+
 ### Zero-Trust Remote Builds (`fore`)
 
 Run builds or ML experiments on an internal VPC/GPU host that holds access to private datasets or artifact registries, while your local repo never leaves your workstation and never copies SSH/git secrets onto the builder:
@@ -178,12 +282,12 @@ fore jacobi@vpc-gpu-01 --mount "$PWD" -- python3 eval.py
 
 ---
 
-## Try All Three Locally (Zero Remote Host Needed)
+## Try Locally (Zero Remote Host Needed)
 
-You can exercise the exact production wire protocols, kernel FUSE mounts, closure filtering, and `tun0` network-namespace tunneling on a single Linux machine using `--stub`:
+You can exercise the exact production wire protocols, kernel FUSE mounts, closure filtering, `tun0` tunneling, remote filesystem mounts, and inbound traffic intercepts on a single Linux machine using `--stub`:
 
 ```bash
-# Build all four static binaries with Nix:
+# Build all eight static binaries with Nix:
 nix-build -A pkg
 export PATH="$PWD/result/bin:$PATH"
 
@@ -200,15 +304,27 @@ wedge --stub "$(command -v back9-stub)" --tier3 --no-tekbox -- jq --version
 hook --stub "$(command -v back9-stub)" -- sh -c 'cat /etc/resolv.conf && cat /proc/net/dev'
 hook --stub "$(command -v back9-stub)" -- curl -fsS https://ifconfig.me
 
-rm -rf /tmp/fore-demo /tmp/wedge-store
+# 4. chip — mount a remote directory locally via rootless FUSE (or --pull):
+chip --ro --stub "$(command -v back9-stub)" --remote-root /tmp/fore-demo -- cat in.txt
+
+# 5. slice — intercept inbound TCP/HTTP to a local port (foreground; Ctrl-C to stop):
+# slice --stub "$(command -v back9-stub)" 18080:13000
+
+rm -rf /tmp/fore-demo
 ```
+
+`fairway` and `scramble` can also be exercised locally against `kubectl proxy` (`--api-url http://127.0.0.1:8001`) or running Docker/Podman containers (`scramble ps docker://`).
 
 ---
 
 ## Platform & Privilege Matrix
 
-| Tool        | Local Client OS          | Remote Target OS | Root / `CAP_SYS_ADMIN` / `CAP_NET_ADMIN` Needed?          | Remote Dependencies                                               |
-| ----------- | ------------------------ | ---------------- | --------------------------------------------------------- | ----------------------------------------------------------------- |
-| **`fore`**  | Linux, macOS             | Linux            | **No** (unprivileged userns + `/dev/fuse`)                | `sshd`, `/dev/fuse`, `/bin/sh` (`curl`/`wget` on first run)       |
-| **`wedge`** | Linux, macOS             | Linux (K8s/SSH)  | **No** (Tier-2 FUSE or Tier-3 zero-priv 9P)               | K8s `ephemeralcontainers` + `/exec` (or `sshd`); **no `/bin/sh`** |
-| **`hook`**  | **Linux** (local `tun0`) | Linux (K8s/SSH)  | **No** (local userns + `/dev/net/tun`; zero remote privs) | `sshd` or K8s `/exec` (zero `CAP_NET_ADMIN` on remote)            |
+| Tool           | Local Client OS                    | Remote Target OS              | Root / `CAP_SYS_ADMIN` / `CAP_NET_ADMIN` Needed?          | Remote Dependencies                                          |
+| -------------- | ---------------------------------- | ----------------------------- | --------------------------------------------------------- | ------------------------------------------------------------ |
+| **`fore`**     | Linux, macOS                       | Linux (SSH/K8s/Docker/Podman) | **No** (Tier-2 FUSE or Tier-3 zero-priv 9P)               | `sshd`, K8s `/exec`, or `docker`/`podman`                    |
+| **`wedge`**    | Linux, macOS                       | Linux (K8s/Docker/Podman/SSH) | **No** (Tier-2 FUSE or Tier-3 zero-priv 9P)               | K8s `/exec`, `docker`/`podman`, or `sshd`; **no `/bin/sh`**  |
+| **`hook`**     | **Linux** (local `tun0`)           | Linux (K8s/SSH)               | **No** (local userns + `/dev/net/tun`; zero remote privs) | `sshd` or K8s `/exec` (zero `CAP_NET_ADMIN` on remote)       |
+| **`chip`**     | Linux (FUSE), macOS (`--pull`)     | Linux (K8s/Docker/Podman/SSH) | **No** (local rootless `/dev/fuse` or `--pull`)           | K8s `/exec`, `docker`/`podman`, or `sshd` (**zero `tar`**)   |
+| **`slice`**    | Linux, macOS                       | Linux (K8s/Docker/Podman/SSH) | **No** (unprivileged TCP listener & `back9-mux` proxy)    | K8s `/exec`, `docker`/`podman`, or `sshd` (zero privs)       |
+| **`fairway`**  | Linux (FUSE), macOS (`--snapshot`) | Kubernetes API                | **No** (local rootless `/dev/fuse` or `--snapshot`)       | Kubernetes API only (zero `kubectl`, zero sidecar)           |
+| **`scramble`** | Linux, macOS                       | K8s / Docker / Podman         | **No** (direct HTTPS/mTLS + WebSocket `/exec`)            | Kubernetes API or `docker`/`podman` (zero `kubectl`/`stern`) |

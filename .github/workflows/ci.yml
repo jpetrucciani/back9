@@ -60,7 +60,7 @@ jobs:
               if not m or m.group(1) != version:
                   got = m.group(1) if m else "<missing>"
                   sys.exit(f"error: {path} cli_new version {got!r} != tektite.toml {version!r}")
-          print(f"Verified all 4 CLI versions match tektite.toml ({version}).")
+          print(f"Verified all CLI versions match tektite.toml ({version}).")
           PY
 
           tektite test .
@@ -85,7 +85,7 @@ jobs:
         run: |
           set -euo pipefail
           out="$(nix-build --no-out-link -A pkg)"
-          for b in fore wedge hook back9-stub; do
+          for b in fore wedge hook chip slice fairway scramble back9-stub; do
             "$out/bin/$b" --version
             "$out/bin/$b" --completions bash >/dev/null
             "$out/bin/$b" --manpage >/dev/null

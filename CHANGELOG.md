@@ -4,6 +4,34 @@ All notable changes to `back9` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-21
+
+### Added
+
+- **`chip` — mount any remote Pod, Docker/Podman container, or SSH directory locally** (`bins/chip.tek`, `bins/back9_stub.tek`, `docs/chip.md`):
+  - Exact mirror of `fore`: runs a confined `9P2000.L` server inside `back9-stub --mode chip --stdio` (auto-resolving `/proc/1/root` for `FROM scratch` Kubernetes ephemeral containers and Docker sidecars) and mounts it locally inside an unprivileged `CLONE_NEWUSER|CLONE_NEWNS` + `/dev/fuse` view (zero root, zero `fusermount3`).
+  - Supports `--ro` (read-only enforcement at the remote `9P2000.L` server), `--pull <dir>` (zero-FUSE, zero-`tar` 9P snapshot download working on macOS & Linux against `FROM scratch` pods), and `k8s://`, `docker://`, `podman://`, `[ssh://]user@host`, `--kubectl`, `--sidecar`, and `--stub` targets.
+- **`slice` — intercept or mirror inbound remote traffic to `localhost`** (`bins/slice.tek`, `bins/back9_stub.tek`, `crates/back9-mux/src/lib.tek`, `crates/back9-net/src/lib.tek`, `docs/slice.md`):
+  - Exact mirror of `hook`: listens on a remote Pod, Docker/Podman container, or SSH port and multiplexes concurrent inbound TCP/HTTP connections over `back9-mux` (`kind=4`) straight to `127.0.0.1:<local_port>` with zero `CAP_NET_ADMIN` and zero cluster-side daemon.
+  - Supports full TCP intercept, HTTP `--header "Key: Value"` personal intercepts (non-matching traffic seamlessly proxies to `--fallback <host:port>`), and `--mirror` shadow traffic (authoritative response served by `--fallback`, live copy streamed to `localhost`).
+- **`fairway` — literal Plan 9 `/k8s` rootless FUSE tree** (`bins/fairway.tek`, `crates/back9-net/src/lib.tek`, `docs/fairway.md`):
+  - Mounts Kubernetes namespaces (`pods/<pod>/{status.txt,logs,raw.json}`, `services/<svc>/{summary.txt,raw.json}`, `configmaps/<cm>/<key>`, and base64-decoded `secrets/<sec>/<key>`) locally via unprivileged `CLONE_NEWUSER|CLONE_NEWNS` + `/dev/fuse` with zero `kubectl`, plus `--no-secrets`, `--api-url`, and zero-FUSE `--snapshot <dir>` (works on macOS & Linux).
+- **`scramble` — selector-wide multi-pod & container fan-out** (`bins/scramble.tek`, `crates/back9-net/src/lib.tek`, `docs/scramble.md`):
+  - Pure-`.tek` zero-`kubectl` / zero-`stern` fan-out across `k8s://<ns>[/<selector>]`, `docker://[filter]`, and `podman://[filter]` supporting `ps`, color-tagged `logs [-f]` (with live new-pod discovery), and direct RFC 6455 WebSocket `exec`.
+- **Multi-transport `fore` (`ssh://`, `k8s://`, `docker://`, `podman://`) + automatic Tier-3 fallback** (`bins/fore.tek`, `bins/back9_stub.tek`):
+  - Extended `fore` to run local `$PWD` / binaries directly inside Kubernetes pods (`k8s://<ns>/<pod>`, direct mTLS WebSocket or `--kubectl`) and Docker/Podman containers (`docker://<c>`, `podman://<c>`, direct `cp`+`exec` or `--sidecar`) in addition to SSH, with automatic Tier-3 9P materialization when `/dev/fuse` is absent inside standard containers or `FROM scratch` pods.
+- **Docker & Podman targets (`docker://` and `podman://`) in `wedge`, `chip`, and `slice`** (`bins/wedge.tek`, `bins/chip.tek`, `bins/slice.tek`, `crates/back9-mux/src/lib.tek`):
+  - Auto-detects container daemon architecture, locates or SHA-256-caches a Linux `back9-stub`, and injects directly via `cp`+`exec` inside the container's own namespaces — with automatic fallback to `--sidecar` (`run --rm -i --pid=container:... --network=container:...`) for `--read-only` or `FROM scratch` containers.
+
+### Fixed
+
+- **Zero glibc mismatch on non-root containers & bare SSH hosts in `wedge`** (`bins/back9_stub.tek`):
+  - Removed global `LD_LIBRARY_PATH` pollution when mounting outside `/nix/store` (which could break host `/usr/bin/*` binaries on older glibc distros) and replaced it with per-binary `ld-linux --library-path` wrappers under `/tmp/back9-wbin-<pid>`.
+- **Clean `/nix/store` teardown & interactive PTY `PATH` in `wedge`** (`bins/back9_stub.tek`):
+  - Fixed the `/nix/store/.back9-probe` write check, moved Tier-3 `/nix/store` and FUSE cleanup before `ControlOp::Exit` so zero files are left behind on exit, and propagated `PATH` and `BACK9_NIX_STORE` into interactive PTY `tekbox sh` sessions.
+- **Auto-detected `--container` in `hook k8s://`** (`bins/hook.tek`):
+  - Defaulted `--container` to empty so `hook k8s://<ns>/<pod>` auto-detects the pod's first container just like `wedge`, `chip`, and `slice`.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

@@ -1,0 +1,564 @@
+//! slice — Intercept or mirror inbound traffic from a Pod, Docker/Podman container, or SSH host to localhost.
+//!
+//! Usage:
+//!   slice k8s://<ns>/<pod> <remote_port>:<local_port> [--header "X-Dev: jacobi"] [--fallback 127.0.0.1:8080]
+//!   slice k8s://<ns>/<pod> <remote_port>:<local_port> --mirror --fallback 127.0.0.1:8080
+//!   slice docker://<container> <remote_port>:<local_port> [--sidecar]
+//!   slice podman://<container> <remote_port>:<local_port> [--sidecar]
+//!   slice [ssh://]<user@host> <remote_port>:<local_port>
+//!   slice --stub <back9-stub> --ports <remote_port>:<local_port> [--header ...] [--fallback ...] [--mirror]
+import std::bytes
+import std::fs
+import std::sys_raw
+import back9_mux
+import back9_net
+
+fn slice_parse_listen_addr(spec: Str) -> Str {
+    let s = spec.trim()
+    let n = str_split_count(s, ":")
+    if n >= 3 {
+        let h = str_split_get(s, ":", 0).trim()
+        let p = str_split_get(s, ":", 1).trim()
+        if h.len() > 0 {
+            return f"{h}:{p}"
+        }
+        return f"0.0.0.0:{p}"
+    }
+    if n == 2 {
+        let p = str_split_get(s, ":", 0).trim()
+        return f"0.0.0.0:{p}"
+    }
+    return f"0.0.0.0:{s}"
+}
+
+fn slice_parse_local_port(spec: Str) -> i64 {
+    let s = spec.trim()
+    let n = str_split_count(s, ":")
+    if n >= 3 {
+        return str_to_i64(str_split_get(s, ":", 2).trim(), 0)
+    }
+    if n == 2 {
+        return str_to_i64(str_split_get(s, ":", 1).trim(), 0)
+    }
+    return str_to_i64(s, 0)
+}
+
+struct SliceClientState {
+    local_host: Str,
+    local_port: i64,
+    socks: Map<i64, i64>,
+    fds: Map<i64, i64>,
+    cids: Vec<i64>,
+}
+
+fn slice_client_close(inout st: SliceClientState, cid: i64) -> i64 {
+    let s = map_get(st.socks, cid, -1)
+    if s >= 0 {
+        let _ = net_close(s)
+        let _ = map_del(st.socks, cid)
+    }
+    let _ = map_del(st.fds, cid)
+    return 0
+}
+
+fn slice_client_handle_tcp_frame(inout st: SliceClientState, cid: i64, fl: i64, payload: Bytes) -> i64
+    needs { SysRaw }
+{
+    if fl & mux_tcp_open() != 0 {
+        let s = net_tcp_connect(st.local_host, st.local_port, 3000)
+        if s < 0 {
+            return -1
+        }
+        let sfd = net_socket_fd(s)
+        trusted {
+            let _ = fd_set_nonblocking(sfd, 1)
+        }
+        let _ = map_set(st.socks, cid, s)
+        let _ = map_set(st.fds, cid, sfd)
+        let _ = vec_push(st.cids, cid)
+        if bytes_len(payload) > 0 {
+            trusted {
+                let _ = fd_write_all(sfd, payload)
+            }
+        }
+        return 1
+    }
+    let sfd = map_get(st.fds, cid, -1)
+    let s = map_get(st.socks, cid, -1)
+    if bytes_len(payload) > 0 && sfd >= 0 {
+        trusted {
+            let _ = fd_write_all(sfd, payload)
+        }
+    }
+    if fl & mux_tcp_rst() != 0 {
+        let _ = slice_client_close(inout st, cid)
+    } else if fl & mux_tcp_eof() != 0 && s >= 0 {
+        let _ = net_shutdown_write(s)
+    }
+    return 0
+}
+
+struct SliceRunOpts {
+    listen_addr: Str,
+    local_host: Str,
+    local_port: i64,
+    fallback_addr: Str,
+    header_spec: Str,
+    mirror: i64,
+}
+
+fn slice_run_proc_mux(stub_h: i64, opts: SliceRunOpts) -> i64
+    needs { SysRaw }
+{
+    let _ = sys_install_signals()
+    var wfd = -1
+    var rfd = -1
+    var efd = -1
+    trusted {
+        wfd = proc_stdin_fd(stub_h)
+        rfd = proc_stdout_fd(stub_h)
+        efd = proc_stderr_fd(stub_h)
+        let _ = fd_set_nonblocking(efd, 1)
+    }
+    if wfd < 0 || rfd < 0 {
+        let _ = eprint_str("slice error: invalid stub pipe descriptors")
+        return 1
+    }
+    let hs = bytes_new()
+    let _ = bytes_push_u8(hs, mux_op_handshake())
+    let _ = bytes_push_bytes(hs, bytes_from_str(f"{opts.listen_addr}\n{opts.fallback_addr}\n{opts.header_spec}\n{opts.mirror}"))
+    if mux_wire_write(wfd, 0, mux_kind_control(), 0, hs) < 0 {
+        let _ = eprint_str("slice error: failed to send handshake")
+        return 1
+    }
+    let ack = mux_wire_read_raw(rfd)
+    if mux_frame_ok(ack) == 0 {
+        let _ = eprint_str("slice error: back9-stub closed before handshake ACK")
+        let _ = proc_wait(stub_h)
+        return 1
+    }
+    let ack_str = bytes_to_str(mux_frame_payload(ack)).trim()
+    if str_starts_with(ack_str, "slice:ok:") == 0 {
+        let _ = eprint_str(f"slice error: remote stub failed: {ack_str}")
+        let _ = proc_wait(stub_h)
+        return 1
+    }
+    let bound_port = str_slice(ack_str, 9, ack_str.len())
+    var mode_note = "intercept"
+    if opts.mirror == 1 {
+        mode_note = "mirror"
+    } else if opts.header_spec.len() > 0 {
+        mode_note = f"header={opts.header_spec}"
+    }
+    let _ = str_print(f"slice: ready ({mode_note}, remote_port={bound_port} -> {opts.local_host}:{opts.local_port})")
+    var st = SliceClientState { local_host: opts.local_host, local_port: opts.local_port, socks: map_new(), fds: map_new(), cids: vec_new() }
+    var done = 0
+    while done == 0 {
+        let sig = sys_poll_signal()
+        if sig == 2 || sig == 15 {
+            let _ = mux_wire_write(wfd, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 0, 0))
+            break
+        }
+        var did_work = 0
+        if sys_poll_fd(rfd, 0) == 1 {
+            let mf = mux_wire_read_raw(rfd)
+            if mux_frame_ok(mf) == 0 {
+                done = 1
+            } else {
+                let k = mux_frame_kind(mf)
+                let cid = mux_frame_stream_id(mf)
+                let fl = mux_frame_flags(mf)
+                let p = mux_frame_payload(mf)
+                if k == mux_kind_tcp() {
+                    let rc = slice_client_handle_tcp_frame(inout st, cid, fl, p)
+                    if rc < 0 {
+                        let _ = mux_wire_write(wfd, cid, mux_kind_tcp(), mux_tcp_rst(), bytes_new())
+                    }
+                    did_work = 1
+                } else if k == mux_kind_control() && mux_ctl_op(p) == mux_op_exit() {
+                    done = 1
+                }
+            }
+        }
+        var ci = 0
+        let cn = vec_len(st.cids)
+        while ci < cn {
+            let cid = vec_get(st.cids, ci)
+            let sfd = map_get(st.fds, cid, -1)
+            if sfd >= 0 {
+                var chunk = bytes_new()
+                trusted {
+                    chunk = fd_read(sfd, 16384)
+                }
+                if bytes_len(chunk) > 0 {
+                    let _ = mux_wire_write(wfd, cid, mux_kind_tcp(), 0, chunk)
+                    did_work = 1
+                } else {
+                    let e = sys_last_errno()
+                    if e != 11 && e != 35 {
+                        let _ = slice_client_close(inout st, cid)
+                        let _ = mux_wire_write(wfd, cid, mux_kind_tcp(), mux_tcp_eof(), bytes_new())
+                        did_work = 1
+                    }
+                }
+            }
+            ci = ci + 1
+        }
+        if done == 0 && did_work == 0 {
+            let _ = sys_poll_fd(rfd, 2)
+        }
+    }
+    var ci = 0
+    while ci < vec_len(st.cids) {
+        let _ = slice_client_close(inout st, vec_get(st.cids, ci))
+        ci = ci + 1
+    }
+    trusted {
+        let _ = proc_close_stdin(stub_h)
+    }
+    let _ = proc_wait(stub_h)
+    return 0
+}
+
+fn slice_run_ws_mux(inout ws: K8sWsConn, opts: SliceRunOpts) -> i64
+    needs { SysRaw }
+{
+    let _ = sys_install_signals()
+    let hs = bytes_new()
+    let _ = bytes_push_u8(hs, mux_op_handshake())
+    let _ = bytes_push_bytes(hs, bytes_from_str(f"{opts.listen_addr}\n{opts.fallback_addr}\n{opts.header_spec}\n{opts.mirror}"))
+    let hs_frame = mux_wire_encode(0, mux_kind_control(), 0, hs)
+    if k8s_ws_send_channel(ws, 0, hs_frame) < 0 {
+        let _ = eprint_str("slice error: failed to send handshake over K8s WebSocket")
+        return 1
+    }
+    var mux_rx = bytes_new()
+    var ready = 0
+    var st = SliceClientState { local_host: opts.local_host, local_port: opts.local_port, socks: map_new(), fds: map_new(), cids: vec_new() }
+    var done = 0
+    while done == 0 && ws.closed == 0 {
+        let sig = sys_poll_signal()
+        if sig == 2 || sig == 15 {
+            let ef = mux_wire_encode(0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 0, 0))
+            let _ = k8s_ws_send_channel(ws, 0, ef)
+            break
+        }
+        let msg = k8s_ws_poll_recv(inout ws, 2)
+        let mn = bytes_len(msg)
+        if mn > 1 {
+            let ch = bytes_get_u8(msg, 0)
+            let body = bytes_slice(msg, 1, mn)
+            if ch == 1 {
+                let _ = bytes_push_bytes(mux_rx, body)
+            } else if ch == 2 || ch == 3 {
+                trusted {
+                    let _ = fd_write_all(2, body)
+                }
+            }
+        }
+        var consumed = 0
+        let rlen = bytes_len(mux_rx)
+        while consumed + 10 <= rlen {
+            let plen = bytes_read_u32_le(mux_rx, consumed)
+            if consumed + 10 + plen > rlen {
+                break
+            }
+            let raw = bytes_slice(mux_rx, consumed, consumed + 10 + plen)
+            consumed = consumed + 10 + plen
+            let k = mux_frame_kind(raw)
+            let cid = mux_frame_stream_id(raw)
+            let fl = mux_frame_flags(raw)
+            let p = mux_frame_payload(raw)
+            if ready == 0 && k == mux_kind_control() {
+                let ack_str = bytes_to_str(p).trim()
+                if str_starts_with(ack_str, "slice:ok:") == 0 {
+                    let _ = eprint_str(f"slice error: remote stub failed: {ack_str}")
+                    done = 1
+                } else {
+                    ready = 1
+                    let bound_port = str_slice(ack_str, 9, ack_str.len())
+                    let _ = str_print(f"slice: ready (remote_port={bound_port} -> {opts.local_host}:{opts.local_port})")
+                }
+            } else if k == mux_kind_tcp() {
+                let rc = slice_client_handle_tcp_frame(inout st, cid, fl, p)
+                if rc < 0 {
+                    let rf = mux_wire_encode(cid, mux_kind_tcp(), mux_tcp_rst(), bytes_new())
+                    let _ = k8s_ws_send_channel(ws, 0, rf)
+                }
+            } else if k == mux_kind_control() && mux_ctl_op(p) == mux_op_exit() {
+                done = 1
+            }
+        }
+        if consumed > 0 {
+            if consumed >= rlen {
+                mux_rx = bytes_new()
+            } else {
+                mux_rx = bytes_slice(mux_rx, consumed, rlen)
+            }
+        }
+        var ci = 0
+        let cn = vec_len(st.cids)
+        while ci < cn {
+            let cid = vec_get(st.cids, ci)
+            let sfd = map_get(st.fds, cid, -1)
+            if sfd >= 0 {
+                var chunk = bytes_new()
+                trusted {
+                    chunk = fd_read(sfd, 16384)
+                }
+                if bytes_len(chunk) > 0 {
+                    let df = mux_wire_encode(cid, mux_kind_tcp(), 0, chunk)
+                    let _ = k8s_ws_send_channel(ws, 0, df)
+                } else {
+                    let e = sys_last_errno()
+                    if e != 11 && e != 35 {
+                        let _ = slice_client_close(inout st, cid)
+                        let ef = mux_wire_encode(cid, mux_kind_tcp(), mux_tcp_eof(), bytes_new())
+                        let _ = k8s_ws_send_channel(ws, 0, ef)
+                    }
+                }
+            }
+            ci = ci + 1
+        }
+    }
+    var ci = 0
+    while ci < vec_len(st.cids) {
+        let _ = slice_client_close(inout st, vec_get(st.cids, ci))
+        ci = ci + 1
+    }
+    let _ = k8s_ws_close(inout ws)
+    if ready == 0 {
+        return 1
+    }
+    return 0
+}
+
+struct SliceContainerOpts {
+    runtime_bin: Str,
+    container_ref: Str,
+    image: Str,
+    push_stub_opt: Str,
+    arch_opt: Str,
+    force_sidecar: i64,
+}
+
+fn slice_spawn_container_stub(opts: SliceContainerOpts) -> i64
+    needs { SysRaw }
+{
+    let rt = opts.runtime_bin
+    let cname = opts.container_ref
+    let target_arch = mux_container_arch(rt, opts.arch_opt)
+    if opts.force_sidecar == 0 {
+        let local_stub = mux_ensure_linux_stub(opts.push_stub_opt, target_arch, "0.2.1")
+        if local_stub.len() > 0 {
+            let remote_stub = "/tmp/.back9-stub-0.2.1"
+            let cp_args = svec_new()
+            let _ = svec_push(cp_args, "cp")
+            let _ = svec_push(cp_args, local_stub)
+            let _ = svec_push(cp_args, f"{cname}:{remote_stub}")
+            if mux_run_quiet(rt, cp_args) == 0 {
+                let ex_args = svec_new()
+                let _ = svec_push(ex_args, "exec")
+                let _ = svec_push(ex_args, "-i")
+                let _ = svec_push(ex_args, cname)
+                let _ = svec_push(ex_args, remote_stub)
+                let _ = svec_push(ex_args, "--mode")
+                let _ = svec_push(ex_args, "slice")
+                let _ = svec_push(ex_args, "--stdio")
+                var eh = -1
+                trusted {
+                    eh = proc_spawn(rt, ex_args, "", svec_new())
+                }
+                if eh >= 0 {
+                    return eh
+                }
+            }
+        }
+    }
+    let run_args = svec_new()
+    let _ = svec_push(run_args, "run")
+    let _ = svec_push(run_args, "--rm")
+    let _ = svec_push(run_args, "-i")
+    let _ = svec_push(run_args, f"--network=container:{cname}")
+    let _ = svec_push(run_args, opts.image)
+    let _ = svec_push(run_args, "--mode")
+    let _ = svec_push(run_args, "slice")
+    let _ = svec_push(run_args, "--stdio")
+    var rh = -1
+    trusted {
+        rh = proc_spawn(rt, run_args, "", svec_new())
+    }
+    return rh
+}
+
+pub fn main() -> i64
+    needs { SysRaw }
+{
+    let app = cli_new("slice", "0.2.1", "Intercept or mirror inbound traffic from a Pod, Docker/Podman container, or SSH host to localhost (back9)")
+    let _ = cli_opt(app, "ports", "p", "Port mapping `<remote_port>:<local_port>` or `<bind>:<remote_port>:<local_port>`", "")
+    let _ = cli_opt(app, "local-host", "H", "Local destination host for intercepted traffic", "127.0.0.1")
+    let _ = cli_opt(app, "fallback", "f", "Remote fallback upstream `<host:port>` for non-matching `--header` or `--mirror` traffic", "")
+    let _ = cli_opt(app, "header", "M", "Intercept only HTTP requests matching `Header: Value` (non-matching traffic goes to `--fallback`)", "")
+    let _ = cli_flag(app, "mirror", "m", "Mirror live traffic to localhost while `--fallback` serves the authoritative response")
+    let _ = cli_path_opt(app, "stub", "S", "Path to local back9-stub binary for live two-process mode", "")
+    let _ = cli_env(app, "stub", "BACK9_STUB")
+    let _ = cli_opt(app, "remote-stub", "R", "Path to back9-stub on remote SSH target (auto-bootstrapped if empty)", "")
+    let _ = cli_path_opt(app, "push-stub", "P", "Upload/inject a local Linux back9-stub over SSH or docker/podman cp", "")
+    let _ = cli_opt(app, "arch", "a", "Target Linux arch for auto-fetched back9-stub (x86_64-linux or aarch64-linux)", "")
+    let _ = cli_opt(app, "container", "c", "Target Kubernetes container name (auto-detected if empty)", "")
+    let _ = cli_env(app, "container", "BACK9_CONTAINER")
+    let _ = cli_opt(app, "image", "i", "Sidecar/EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.1")
+    let _ = cli_opt(app, "ephemeral", "e", "Attach to an already-running ephemeral container name", "")
+    let _ = cli_path_opt(app, "kubeconfig", "k", "Path to kubeconfig file (defaults to $KUBECONFIG or ~/.kube/config)", "")
+    let _ = cli_flag(app, "kubectl", "K", "Use `kubectl exec -i` transport instead of direct TLS WebSocket")
+    let _ = cli_flag(app, "sidecar", "D", "Force sidecar container (`docker/podman run --network=container:...`) instead of direct cp+exec")
+    let _ = cli_pos(app, "target", "Remote target (k8s://<ns>/<pod>, docker://<c>, podman://<c>, or [ssh://]user@host)", 0)
+    let _ = cli_pos(app, "mapping", "Port mapping `<remote_port>:<local_port>` (alternative to --ports)", 0)
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+    var target_arg = cli_get(m, "target")
+    var port_spec = cli_get(m, "ports")
+    let mapping_pos = cli_get(m, "mapping")
+    if port_spec.len() == 0 {
+        if mapping_pos.len() > 0 {
+            port_spec = mapping_pos
+        } else if cli_get(m, "stub").len() > 0 && target_arg.len() > 0 && target_arg.contains(":") == 1 {
+            port_spec = target_arg
+            target_arg = ""
+        }
+    }
+    if port_spec.len() == 0 {
+        let _ = eprint_str("slice error: specify port mapping `<remote_port>:<local_port>` (or --ports)")
+        return 1
+    }
+    let listen_addr = slice_parse_listen_addr(port_spec)
+    let local_port = slice_parse_local_port(port_spec)
+    if local_port <= 0 {
+        let _ = eprint_str(f"slice error: invalid local port in `{port_spec}`")
+        return 1
+    }
+    let local_host = cli_get(m, "local-host")
+    let fallback_addr = cli_get(m, "fallback")
+    let header_spec = cli_get(m, "header")
+    let mirror = cli_has(m, "mirror")
+    let stub_path = cli_get(m, "stub")
+    let remote_stub_opt = cli_get(m, "remote-stub")
+    let push_stub_opt = cli_get(m, "push-stub")
+    let arch_opt = cli_get(m, "arch")
+    let container = cli_get(m, "container")
+    let image = cli_get(m, "image")
+    let existing_ec = cli_get(m, "ephemeral")
+    let kubeconfig_path = cli_get(m, "kubeconfig")
+    let use_kubectl = cli_has(m, "kubectl")
+    let force_sidecar = cli_has(m, "sidecar")
+    let ropts = SliceRunOpts { listen_addr: listen_addr, local_host: local_host, local_port: local_port, fallback_addr: fallback_addr, header_spec: header_spec, mirror: mirror }
+    if stub_path.len() > 0 {
+        let sargs = svec_new()
+        let _ = svec_push(sargs, "--mode")
+        let _ = svec_push(sargs, "slice")
+        let _ = svec_push(sargs, "--stdio")
+        var sh = -1
+        trusted {
+            sh = proc_spawn(stub_path, sargs, "", svec_new())
+        }
+        if sh < 0 {
+            let _ = eprint_str(f"slice error: failed to spawn stub `{stub_path}`")
+            return 1
+        }
+        return slice_run_proc_mux(sh, ropts)
+    }
+    if target_arg.len() == 0 {
+        let _ = eprint_str("slice error: specify a target (k8s://<ns>/<pod>, docker://<c>, podman://<c>, user@host) or --stub")
+        return 1
+    }
+    let scheme = mux_target_scheme(target_arg)
+    if scheme.eq("docker") == 1 || scheme.eq("podman") == 1 {
+        let cref = str_slice(target_arg, 9, target_arg.len())
+        if cref.len() == 0 {
+            let _ = eprint_str(f"slice error: missing container name in `{target_arg}`")
+            return 1
+        }
+        let copts = SliceContainerOpts { runtime_bin: scheme, container_ref: cref, image: image, push_stub_opt: push_stub_opt, arch_opt: arch_opt, force_sidecar: force_sidecar }
+        let ch = slice_spawn_container_stub(copts)
+        if ch < 0 {
+            let _ = eprint_str(f"slice error: failed to launch `{scheme}` stub for `{cref}`")
+            return 1
+        }
+        return slice_run_proc_mux(ch, ropts)
+    }
+    if scheme.eq("ssh") == 1 {
+        var ssh_target = target_arg
+        if str_starts_with(ssh_target, "ssh://") == 1 {
+            ssh_target = str_slice(ssh_target, 6, ssh_target.len())
+        }
+        let sh = mux_ssh_spawn_stub(ssh_target, "0.2.1", "slice", remote_stub_opt, push_stub_opt)
+        if sh < 0 {
+            let _ = eprint_str(f"slice error: failed to spawn/bootstrap ssh to `{ssh_target}`")
+            return 1
+        }
+        return slice_run_proc_mux(sh, ropts)
+    }
+    var pod_spec = target_arg
+    if str_starts_with(pod_spec, "k8s://") == 1 {
+        pod_spec = str_slice(pod_spec, 6, pod_spec.len())
+    }
+    var ns = "default"
+    var pod = pod_spec
+    let slash = str_index_of(pod_spec, "/")
+    if slash > 0 {
+        ns = str_slice(pod_spec, 0, slash)
+        pod = str_slice(pod_spec, slash + 1, pod_spec.len())
+    }
+    if use_kubectl == 1 {
+        var cname = container
+        if existing_ec.len() > 0 {
+            cname = existing_ec
+        }
+        let kargs = svec_new()
+        let _ = svec_push(kargs, "exec")
+        let _ = svec_push(kargs, "-i")
+        let _ = svec_push(kargs, "-n")
+        let _ = svec_push(kargs, ns)
+        let _ = svec_push(kargs, pod)
+        if cname.len() > 0 {
+            let _ = svec_push(kargs, "-c")
+            let _ = svec_push(kargs, cname)
+        }
+        let _ = svec_push(kargs, "--")
+        let _ = svec_push(kargs, "/back9-stub")
+        let _ = svec_push(kargs, "--mode")
+        let _ = svec_push(kargs, "slice")
+        let _ = svec_push(kargs, "--stdio")
+        var kh = -1
+        trusted {
+            kh = proc_spawn("kubectl", kargs, "", svec_new())
+        }
+        if kh < 0 {
+            let _ = eprint_str("slice error: failed to spawn `kubectl exec`")
+            return 1
+        }
+        return slice_run_proc_mux(kh, ropts)
+    }
+    let cfg = k8s_load_config(kubeconfig_path)
+    if cfg.ok == 0 {
+        let _ = eprint_str("slice error: unable to load kubeconfig (set --kubeconfig or $KUBECONFIG)")
+        return 1
+    }
+    var ec_name = existing_ec
+    if ec_name.len() == 0 {
+        ec_name = k8s_attach_ephemeral_stub(cfg, ns, pod, container, image, "slice")
+        if ec_name.len() == 0 {
+            let _ = eprint_str(f"slice error: failed to attach EphemeralContainer to {ns}/{pod}")
+            return 1
+        }
+    }
+    let exec_path = f"/api/v1/namespaces/{ns}/pods/{pod}/exec?container={ec_name}&stdin=true&stdout=true&stderr=true&tty=false&command=/back9-stub&command=--mode&command=slice&command=--stdio"
+    var ws = k8s_ws_connect(cfg, exec_path)
+    if ws.closed == 1 || ws.handle < 0 {
+        let _ = eprint_str(f"slice error: K8s WebSocket /exec upgrade failed for {ns}/{pod}/{ec_name}")
+        return 1
+    }
+    return slice_run_ws_mux(inout ws, ropts)
+}

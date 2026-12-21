@@ -7,7 +7,7 @@
 :::
 
 ::: info Platform note
-Live `tun0` network-namespace isolation (`CLONE_NEWUSER|CLONE_NEWNET` + `/dev/net/tun`) is **Linux-only** on the local side (`fore` and `wedge` work from both macOS and Linux). On `aarch64-darwin`, `hook` builds cleanly and supports `--local` L3/egress verification mode.
+Live `tun0` network-namespace isolation (`CLONE_NEWUSER|CLONE_NEWNET` + `/dev/net/tun`) is **Linux-only** on the local side (`fore`, `wedge`, `slice`, `scramble`, `chip --pull`, and `fairway --snapshot` work from both macOS and Linux). On `aarch64-darwin`, `hook` builds cleanly and supports `--local` L3/egress verification mode.
 :::
 
 ## How It Works
@@ -45,8 +45,8 @@ hook [OPTIONS] [TARGET] [-- <COMMAND>...]
 | `--stub <path>`        | `-s`  | `BACK9_STUB` | `""`                                     | Path to local `back9-stub` binary for live two-process `tun0` + `NetL3` egress |
 | `--remote-stub <path>` | `-R`  | —            | `""`                                     | Path to `back9-stub` on remote SSH target (auto-bootstrapped if omitted)       |
 | `--push-stub <path>`   | `-P`  | —            | `""`                                     | Upload a local Linux `back9-stub` over SSH stdin (air-gapped/dev hosts)        |
-| `--container <name>`   | `-c`  | —            | `app`                                    | Target Kubernetes container name for `k8s://` targets                          |
-| `--image <ref>`        | `-i`  | —            | `ghcr.io/jpetrucciani/back9-stub:v0.2.0` | EphemeralContainer image containing `/back9-stub` for `k8s://` targets         |
+| `--container <name>`   | `-c`  | —            | auto-detected                            | Target Kubernetes container name for `k8s://` targets (auto-detected if empty) |
+| `--image <ref>`        | `-i`  | —            | `ghcr.io/jpetrucciani/back9-stub:v0.2.1` | EphemeralContainer image containing `/back9-stub` for `k8s://` targets         |
 | `--ephemeral <name>`   | `-e`  | —            | `""`                                     | Attach to an already-running ephemeral container name                          |
 | `--kubeconfig <path>`  | `-k`  | —            | `$KUBECONFIG` / `~/.kube/config`         | Path to kubeconfig file for `k8s://` targets                                   |
 | `--local`              | `-l`  | —            | `false`                                  | Run in local loopback L3 verification mode                                     |

@@ -1,0 +1,947 @@
+//! fairway — Mount a Kubernetes cluster/namespace as a local Plan 9-style rootless FUSE tree.
+//!
+//! Virtual tree layout:
+//!   /cluster-info.txt
+//!   /namespaces/<ns>/pods/<pod>/{status.txt, logs, raw.json}
+//!   /namespaces/<ns>/services/<svc>/{summary.txt, raw.json}
+//!   /namespaces/<ns>/configmaps/<cm>/{raw.json, <data-key>...}
+//!   /namespaces/<ns>/secrets/<sec>/{raw.json, <data-key>...}   (base64-decoded)
+//!
+//! Usage:
+//!   fairway [-n <ns>] [-m <dir>] [-- <cmd...>]
+//!   fairway -n prod -- rg "ERROR" namespaces/prod/pods/*/logs
+//!   fairway -n prod --snapshot ./k8s-dump
+//!   fairway --api-url http://127.0.0.1:8001 -- ls namespaces/default/pods
+import std::bytes
+import std::fs
+import std::sys_raw
+import back9_net
+
+fn fw_collect_passthrough_argv() -> StrVec {
+    let out = svec_new()
+    let argc = cli_arg_count()
+    var i = 0
+    var seen = 0
+    while i < argc {
+        let a = cli_arg(i)
+        if seen == 1 {
+            let _ = svec_push(out, a)
+        } else if a.eq("--") == 1 {
+            seen = 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn fw_current_gid() -> i64 {
+    let status = fs_read_str("/proc/self/status")
+    let n = str_split_count(status, "\n")
+    var i = 0
+    while i < n {
+        let line = str_split_get(status, "\n", i)
+        if str_starts_with(line, "Gid:") == 1 {
+            let rest = str_slice(line, 4, line.len()).trim()
+            let first = str_split_get(rest, "\t", 0)
+            let tok = str_split_get(first, " ", 0)
+            return str_to_i64(tok, sys_getuid())
+        }
+        i = i + 1
+    }
+    return sys_getuid()
+}
+
+fn fw_hash_str(s: Str) -> i64 {
+    let b = bytes_from_str(s)
+    let n = bytes_len(b)
+    var h = 1469598103934665603
+    var i = 0
+    while i < n {
+        h = (h ^ bytes_get_u8(b, i)) * 1099511628211
+        i = i + 1
+    }
+    return h
+}
+
+struct FairwayFs {
+    cfg: K8sConfig,
+    ns_filter: Str,
+    tail_lines: i64,
+    no_secrets: i64,
+    local_uid: i64,
+    local_gid: i64,
+    next_ino: i64,
+    paths: StrVec,
+    ino_path: Map<i64, i64>,
+    hash_ino: Map<i64, i64>,
+    cache_vals: StrVec,
+    cache_map: Map<i64, i64>,
+    fh_vals: StrVec,
+    fh_map: Map<i64, i64>,
+    next_fh: i64,
+}
+
+fn fw_new(cfg: K8sConfig, ns_filter: Str, tail_lines: i64, no_secrets: i64) -> FairwayFs {
+    let paths = svec_new()
+    let _ = svec_push(paths, "")
+    let ino_path = map_new()
+    let _ = map_set(ino_path, 1, 0)
+    let hash_ino = map_new()
+    let _ = map_set(hash_ino, fw_hash_str(""), 1)
+    return FairwayFs { cfg: cfg, ns_filter: ns_filter, tail_lines: tail_lines, no_secrets: no_secrets, local_uid: 0, local_gid: 0, next_ino: 2, paths: paths, ino_path: ino_path, hash_ino: hash_ino, cache_vals: svec_new(), cache_map: map_new(), fh_vals: svec_new(), fh_map: map_new(), next_fh: 1 }
+}
+
+fn fw_ino_path(fw: FairwayFs, ino: i64) -> Str {
+    let idx = map_get(fw.ino_path, ino, -1)
+    if idx < 0 {
+        return ""
+    }
+    return svec_get(fw.paths, idx)
+}
+
+fn fw_intern_path(inout fw: FairwayFs, rel: Str) -> i64 {
+    if rel.len() == 0 {
+        return 1
+    }
+    let h = fw_hash_str(rel)
+    let ex = map_get(fw.hash_ino, h, -1)
+    if ex > 0 {
+        if fw_ino_path(fw, ex).eq(rel) == 1 {
+            return ex
+        }
+    }
+    let ino = fw.next_ino
+    fw.next_ino = fw.next_ino + 1
+    let idx = svec_len(fw.paths)
+    let _ = svec_push(fw.paths, rel)
+    let _ = map_set(fw.ino_path, ino, idx)
+    let _ = map_set(fw.hash_ino, h, ino)
+    return ino
+}
+
+fn fw_get_cached(inout fw: FairwayFs, api_path: Str) -> Str {
+    let h = fw_hash_str(api_path)
+    let ex = map_get(fw.cache_map, h, -1)
+    if ex >= 0 {
+        return svec_get(fw.cache_vals, ex)
+    }
+    let resp = k8s_http_request(fw.cfg, "GET", api_path, "", "")
+    var body = ""
+    if resp.status >= 200 && resp.status < 300 {
+        body = resp.body
+    }
+    let idx = svec_len(fw.cache_vals)
+    let _ = svec_push(fw.cache_vals, body)
+    let _ = map_set(fw.cache_map, h, idx)
+    return body
+}
+
+fn fw_is_dir_path(rel: Str) -> i64 {
+    if rel.len() == 0 {
+        return 1
+    }
+    if rel.eq("namespaces") == 1 {
+        return 1
+    }
+    let n = str_split_count(rel, "/")
+    if str_split_get(rel, "/", 0).eq("namespaces") == 0 {
+        return 0
+    }
+    if n == 2 || n == 3 || n == 4 {
+        return 1
+    }
+    return 0
+}
+
+fn fw_list_dir(inout fw: FairwayFs, rel: Str) -> StrVec {
+    let out = svec_new()
+    if rel.len() == 0 {
+        let _ = svec_push(out, "cluster-info.txt")
+        let _ = svec_push(out, "namespaces")
+        return out
+    }
+    if rel.eq("namespaces") == 1 {
+        if fw.ns_filter.len() > 0 {
+            let _ = svec_push(out, fw.ns_filter)
+            return out
+        }
+        let body = fw_get_cached(inout fw, "/api/v1/namespaces")
+        let items = k8s_json_extract_items(body)
+        var i = 0
+        while i < svec_len(items) {
+            let nm = k8s_json_extract_metadata_name(svec_get(items, i))
+            if nm.len() > 0 {
+                let _ = svec_push(out, nm)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    let n = str_split_count(rel, "/")
+    if str_split_get(rel, "/", 0).eq("namespaces") == 0 {
+        return out
+    }
+    let ns = str_split_get(rel, "/", 1)
+    if n == 2 {
+        let _ = svec_push(out, "pods")
+        let _ = svec_push(out, "services")
+        let _ = svec_push(out, "configmaps")
+        if fw.no_secrets == 0 {
+            let _ = svec_push(out, "secrets")
+        }
+        return out
+    }
+    let kind = str_split_get(rel, "/", 2)
+    if n == 3 {
+        if kind.eq("pods") == 1 || kind.eq("services") == 1 || kind.eq("configmaps") == 1 || kind.eq("secrets") == 1 && fw.no_secrets == 0 {
+            let body = fw_get_cached(inout fw, f"/api/v1/namespaces/{ns}/{kind}")
+            let items = k8s_json_extract_items(body)
+            var i = 0
+            while i < svec_len(items) {
+                let nm = k8s_json_extract_metadata_name(svec_get(items, i))
+                if nm.len() > 0 {
+                    let _ = svec_push(out, nm)
+                }
+                i = i + 1
+            }
+        }
+        return out
+    }
+    if n == 4 {
+        let name = str_split_get(rel, "/", 3)
+        if kind.eq("pods") == 1 {
+            let _ = svec_push(out, "status.txt")
+            let _ = svec_push(out, "logs")
+            let _ = svec_push(out, "raw.json")
+            return out
+        }
+        if kind.eq("services") == 1 {
+            let _ = svec_push(out, "summary.txt")
+            let _ = svec_push(out, "raw.json")
+            return out
+        }
+        if kind.eq("configmaps") == 1 || kind.eq("secrets") == 1 && fw.no_secrets == 0 {
+            let _ = svec_push(out, "raw.json")
+            let body = fw_get_cached(inout fw, f"/api/v1/namespaces/{ns}/{kind}/{name}")
+            let keys = k8s_json_extract_data_keys(body)
+            var i = 0
+            while i < svec_len(keys) {
+                let k = svec_get(keys, i)
+                if k.len() > 0 && str_index_of(k, "/") < 0 {
+                    let _ = svec_push(out, k)
+                }
+                i = i + 1
+            }
+            return out
+        }
+    }
+    return out
+}
+
+fn fw_read_file_str(inout fw: FairwayFs, rel: Str) -> Str {
+    if rel.eq("cluster-info.txt") == 1 {
+        var ns_note = "(all namespaces)"
+        if fw.ns_filter.len() > 0 {
+            ns_note = fw.ns_filter
+        }
+        return f"server: {fw.cfg.server}\nscheme: {fw.cfg.scheme}\nhost: {fw.cfg.host}:{fw.cfg.port}\nnamespace: {ns_note}\n"
+    }
+    let n = str_split_count(rel, "/")
+    if n != 5 || str_split_get(rel, "/", 0).eq("namespaces") == 0 {
+        return ""
+    }
+    let ns = str_split_get(rel, "/", 1)
+    let kind = str_split_get(rel, "/", 2)
+    let name = str_split_get(rel, "/", 3)
+    let leaf = str_split_get(rel, "/", 4)
+    if kind.eq("pods") == 1 {
+        if leaf.eq("logs") == 1 {
+            let resp = k8s_http_request(fw.cfg, "GET", f"/api/v1/namespaces/{ns}/pods/{name}/log?tailLines={fw.tail_lines}", "", "")
+            if resp.status >= 200 && resp.status < 300 {
+                return resp.body
+            }
+            return ""
+        }
+        let body = fw_get_cached(inout fw, f"/api/v1/namespaces/{ns}/pods/{name}")
+        if leaf.eq("raw.json") == 1 {
+            return body
+        }
+        if leaf.eq("status.txt") == 1 {
+            let sum = k8s_json_pod_summary(body)
+            let p0 = str_split_get(sum, "\t", 0)
+            let p1 = str_split_get(sum, "\t", 1)
+            let p2 = str_split_get(sum, "\t", 2)
+            let p3 = str_split_get(sum, "\t", 3)
+            let p4 = str_split_get(sum, "\t", 4)
+            return f"name: {p0}\nphase: {p1}\npodIP: {p2}\nnodeName: {p3}\ncontainer: {p4}\n"
+        }
+        return ""
+    }
+    if kind.eq("services") == 1 {
+        let body = fw_get_cached(inout fw, f"/api/v1/namespaces/{ns}/services/{name}")
+        if leaf.eq("raw.json") == 1 {
+            return body
+        }
+        if leaf.eq("summary.txt") == 1 {
+            return k8s_json_service_summary(body)
+        }
+        return ""
+    }
+    if kind.eq("configmaps") == 1 {
+        let body = fw_get_cached(inout fw, f"/api/v1/namespaces/{ns}/configmaps/{name}")
+        if leaf.eq("raw.json") == 1 {
+            return body
+        }
+        return k8s_json_extract_data_val(body, leaf)
+    }
+    if kind.eq("secrets") == 1 && fw.no_secrets == 0 {
+        let body = fw_get_cached(inout fw, f"/api/v1/namespaces/{ns}/secrets/{name}")
+        if leaf.eq("raw.json") == 1 {
+            return body
+        }
+        let b64 = k8s_json_extract_data_val(body, leaf)
+        if b64.len() == 0 {
+            return ""
+        }
+        let dec = base64_decode(b64)
+        return bytes_to_str(dec)
+    }
+    return ""
+}
+
+fn fw_fuse_wrap(unique: i64, err_neg: i64, body: Bytes) -> Bytes {
+    let out = bytes_new()
+    let _ = bytes_push_u32_le(out, 16 + bytes_len(body))
+    let _ = bytes_push_u32_le(out, err_neg)
+    let _ = bytes_push_u64_le(out, unique)
+    if bytes_len(body) > 0 {
+        let _ = bytes_push_bytes(out, body)
+    }
+    return out
+}
+
+fn fw_push_attr(fw: FairwayFs, b: Bytes, ino: i64, is_dir: i64, size: i64) -> i64 {
+    var mode = 33060
+    var nlink = 1
+    if is_dir == 1 {
+        mode = 16749
+        nlink = 2
+    }
+    let _ = bytes_push_u64_le(b, ino)
+    let _ = bytes_push_u64_le(b, size)
+    let _ = bytes_push_u64_le(b, (size + 511) / 512)
+    let _ = bytes_push_u64_le(b, 0)
+    let _ = bytes_push_u64_le(b, 0)
+    let _ = bytes_push_u64_le(b, 0)
+    let _ = bytes_push_u32_le(b, 0)
+    let _ = bytes_push_u32_le(b, 0)
+    let _ = bytes_push_u32_le(b, 0)
+    let _ = bytes_push_u32_le(b, mode)
+    let _ = bytes_push_u32_le(b, nlink)
+    let _ = bytes_push_u32_le(b, fw.local_uid)
+    let _ = bytes_push_u32_le(b, fw.local_gid)
+    let _ = bytes_push_u32_le(b, 0)
+    let _ = bytes_push_u32_le(b, 4096)
+    let _ = bytes_push_u32_le(b, 0)
+    return 0
+}
+
+fn fw_read_cstr(buf: Bytes, off: i64) -> Str {
+    let n = bytes_len(buf)
+    var end = off
+    while end < n {
+        if bytes_get_u8(buf, end) == 0 {
+            break
+        }
+        end = end + 1
+    }
+    if end <= off {
+        return ""
+    }
+    return bytes_to_str(bytes_slice(buf, off, end))
+}
+
+fn fw_handle_fuse(inout fw: FairwayFs, req: Bytes) -> Bytes {
+    if bytes_len(req) < 40 {
+        return bytes_new()
+    }
+    let opcode = bytes_read_u32_le(req, 4)
+    let unique = bytes_read_u64_le(req, 8)
+    let nodeid = bytes_read_u64_le(req, 16)
+    if opcode == 2 || opcode == 40 {
+        return bytes_new()
+    }
+    if opcode == 26 {
+        let major = bytes_read_u32_le(req, 40)
+        var minor = bytes_read_u32_le(req, 44)
+        if minor > 31 {
+            minor = 31
+        }
+        let body = bytes_new()
+        let _ = bytes_push_u32_le(body, major)
+        let _ = bytes_push_u32_le(body, minor)
+        let _ = bytes_push_u32_le(body, 65536)
+        let _ = bytes_push_u32_le(body, 0)
+        let _ = bytes_push_u16_le(body, 0)
+        let _ = bytes_push_u16_le(body, 0)
+        let _ = bytes_push_u32_le(body, 65536)
+        let _ = bytes_push_u32_le(body, 0)
+        var pad = 0
+        while pad < 36 {
+            let _ = bytes_push_u8(body, 0)
+            pad = pad + 1
+        }
+        return fw_fuse_wrap(unique, 0, body)
+    }
+    if opcode == 17 {
+        let body = bytes_new()
+        let _ = bytes_push_u64_le(body, 1048576)
+        let _ = bytes_push_u64_le(body, 1048576)
+        let _ = bytes_push_u64_le(body, 1048576)
+        let _ = bytes_push_u64_le(body, 65536)
+        let _ = bytes_push_u64_le(body, 65536)
+        let _ = bytes_push_u32_le(body, 4096)
+        let _ = bytes_push_u32_le(body, 255)
+        let _ = bytes_push_u32_le(body, 4096)
+        let _ = bytes_push_u32_le(body, 0)
+        var pad = 0
+        while pad < 24 {
+            let _ = bytes_push_u8(body, 0)
+            pad = pad + 1
+        }
+        return fw_fuse_wrap(unique, 0, body)
+    }
+    if opcode == 25 || opcode == 34 || opcode == 29 {
+        return fw_fuse_wrap(unique, 0, bytes_new())
+    }
+    if opcode == 18 {
+        let fh = bytes_read_u64_le(req, 40)
+        let _ = map_del(fw.fh_map, fh)
+        return fw_fuse_wrap(unique, 0, bytes_new())
+    }
+    if opcode == 22 || opcode == 23 {
+        return fw_fuse_wrap(unique, -61, bytes_new())
+    }
+    if opcode == 1 {
+        let parent = fw_ino_path(fw, nodeid)
+        let name = fw_read_cstr(req, 40)
+        let entries = fw_list_dir(inout fw, parent)
+        var found = 0
+        var i = 0
+        while i < svec_len(entries) {
+            if svec_get(entries, i).eq(name) == 1 {
+                found = 1
+                break
+            }
+            i = i + 1
+        }
+        if found == 0 {
+            return fw_fuse_wrap(unique, -2, bytes_new())
+        }
+        var child = name
+        if parent.len() > 0 {
+            child = f"{parent}/{name}"
+        }
+        let ino = fw_intern_path(inout fw, child)
+        let is_dir = fw_is_dir_path(child)
+        var sz = 0
+        if is_dir == 0 {
+            let content = fw_read_file_str(inout fw, child)
+            sz = bytes_len(bytes_from_str(content))
+        }
+        let body = bytes_new()
+        let _ = bytes_push_u64_le(body, ino)
+        let _ = bytes_push_u64_le(body, 1)
+        let _ = bytes_push_u64_le(body, 1)
+        let _ = bytes_push_u64_le(body, 1)
+        let _ = bytes_push_u32_le(body, 0)
+        let _ = bytes_push_u32_le(body, 0)
+        let _ = fw_push_attr(fw, body, ino, is_dir, sz)
+        return fw_fuse_wrap(unique, 0, body)
+    }
+    if opcode == 3 {
+        let rel = fw_ino_path(fw, nodeid)
+        let is_dir = fw_is_dir_path(rel)
+        var sz = 0
+        if is_dir == 0 {
+            let content = fw_read_file_str(inout fw, rel)
+            sz = bytes_len(bytes_from_str(content))
+        }
+        let body = bytes_new()
+        let _ = bytes_push_u64_le(body, 1)
+        let _ = bytes_push_u32_le(body, 0)
+        let _ = bytes_push_u32_le(body, 0)
+        let _ = fw_push_attr(fw, body, nodeid, is_dir, sz)
+        return fw_fuse_wrap(unique, 0, body)
+    }
+    if opcode == 27 {
+        let body = bytes_new()
+        let _ = bytes_push_u64_le(body, 1)
+        let _ = bytes_push_u32_le(body, 0)
+        let _ = bytes_push_u32_le(body, 0)
+        return fw_fuse_wrap(unique, 0, body)
+    }
+    if opcode == 28 {
+        let offset = bytes_read_u64_le(req, 48)
+        let max_sz = bytes_read_u32_le(req, 56)
+        let rel = fw_ino_path(fw, nodeid)
+        let entries = fw_list_dir(inout fw, rel)
+        let body = bytes_new()
+        var idx = offset
+        let total = svec_len(entries)
+        while idx < total {
+            let nm = svec_get(entries, idx)
+            var child = nm
+            if rel.len() > 0 {
+                child = f"{rel}/{nm}"
+            }
+            let cino = fw_intern_path(inout fw, child)
+            let nb = bytes_from_str(nm)
+            let nlen = bytes_len(nb)
+            let ent_sz = 24 + nlen + 7 & -8
+            if bytes_len(body) + ent_sz > max_sz {
+                break
+            }
+            var dt = 8
+            if fw_is_dir_path(child) == 1 {
+                dt = 4
+            }
+            let _ = bytes_push_u64_le(body, cino)
+            let _ = bytes_push_u64_le(body, idx + 1)
+            let _ = bytes_push_u32_le(body, nlen)
+            let _ = bytes_push_u32_le(body, dt)
+            let _ = bytes_push_bytes(body, nb)
+            var pad = 24 + nlen
+            while pad < ent_sz {
+                let _ = bytes_push_u8(body, 0)
+                pad = pad + 1
+            }
+            idx = idx + 1
+        }
+        return fw_fuse_wrap(unique, 0, body)
+    }
+    if opcode == 14 {
+        let rel = fw_ino_path(fw, nodeid)
+        let content = fw_read_file_str(inout fw, rel)
+        let fh = fw.next_fh
+        fw.next_fh = fw.next_fh + 1
+        let idx = svec_len(fw.fh_vals)
+        let _ = svec_push(fw.fh_vals, content)
+        let _ = map_set(fw.fh_map, fh, idx)
+        let body = bytes_new()
+        let _ = bytes_push_u64_le(body, fh)
+        let _ = bytes_push_u32_le(body, 1)
+        let _ = bytes_push_u32_le(body, 0)
+        return fw_fuse_wrap(unique, 0, body)
+    }
+    if opcode == 15 {
+        let fh = bytes_read_u64_le(req, 40)
+        let offset = bytes_read_u64_le(req, 48)
+        let sz = bytes_read_u32_le(req, 56)
+        let idx = map_get(fw.fh_map, fh, -1)
+        var content = ""
+        if idx >= 0 {
+            content = svec_get(fw.fh_vals, idx)
+        } else {
+            content = fw_read_file_str(inout fw, fw_ino_path(fw, nodeid))
+        }
+        let cb = bytes_from_str(content)
+        let clen = bytes_len(cb)
+        if offset >= clen {
+            return fw_fuse_wrap(unique, 0, bytes_new())
+        }
+        var end = offset + sz
+        if end > clen {
+            end = clen
+        }
+        return fw_fuse_wrap(unique, 0, bytes_slice(cb, offset, end))
+    }
+    return fw_fuse_wrap(unique, -30, bytes_new())
+}
+
+fn fw_snapshot_tree(inout fw: FairwayFs, rel: Str, dst_dir: Str, depth: i64) -> i64 {
+    if depth > 6 {
+        return 0
+    }
+    let _ = fs_mkdir_all(dst_dir)
+    let entries = fw_list_dir(inout fw, rel)
+    var total = 0
+    var i = 0
+    while i < svec_len(entries) {
+        let nm = svec_get(entries, i)
+        var child = nm
+        if rel.len() > 0 {
+            child = f"{rel}/{nm}"
+        }
+        let dst = f"{dst_dir}/{nm}"
+        if fw_is_dir_path(child) == 1 {
+            total = total + 1 + fw_snapshot_tree(inout fw, child, dst, depth + 1)
+        } else {
+            let content = fw_read_file_str(inout fw, child)
+            let _ = fs_write_str(dst, content)
+            total = total + 1
+        }
+        i = i + 1
+    }
+    return total
+}
+
+fn fw_mount_fuse_private(mountpoint: Str) -> i64
+    needs { SysRaw }
+{
+    let _ = fs_mkdir_all(mountpoint)
+    let uid = sys_getuid()
+    let gid = fw_current_gid()
+    if uid != 0 {
+        var unshared = -1
+        trusted {
+            unshared = sys_unshare(268435456 | 131072)
+        }
+        if unshared == 0 {
+            trusted {
+                let _ = sys_write_id_maps(uid, gid)
+                let _ = sys_mount("", "/", "", 16384 | 262144, "")
+            }
+        }
+    } else {
+        trusted {
+            let _ = sys_unshare(131072)
+            let _ = sys_mount("", "/", "", 16384 | 262144, "")
+        }
+    }
+    var fuse_fd = -1
+    trusted {
+        fuse_fd = sys_fuse_mount(mountpoint, "")
+    }
+    return fuse_fd
+}
+
+fn fw_unmount_fuse(mountpoint: Str, fuse_fd: i64, remove_dir: i64) -> i64
+    needs { SysRaw }
+{
+    if fuse_fd >= 0 {
+        trusted {
+            let _ = fd_close(fuse_fd)
+        }
+    }
+    var um = -1
+    trusted {
+        um = sys_umount(mountpoint, 2)
+    }
+    if um < 0 {
+        let args = svec_new()
+        let _ = svec_push(args, "-u")
+        let _ = svec_push(args, "-z")
+        let _ = svec_push(args, mountpoint)
+        var h = -1
+        trusted {
+            h = proc_spawn("fusermount3", args, "", svec_new())
+        }
+        if h >= 0 {
+            let _ = proc_wait(h)
+        }
+    }
+    if remove_dir == 1 {
+        let _ = fs_rmdir(mountpoint)
+    }
+    return 0
+}
+
+pub fn main() -> i64
+    needs { SysRaw }
+{
+    let app = cli_new("fairway", "0.2.1", "Mount a Kubernetes cluster/namespace as a Plan 9-style rootless FUSE tree (back9)")
+    let _ = cli_opt(app, "namespace", "n", "Restrict mount to a single namespace (lists all namespaces if empty)", "")
+    let _ = cli_env(app, "namespace", "BACK9_NAMESPACE")
+    let _ = cli_path_opt(app, "mount", "m", "Local mountpoint directory (default /tmp/back9-fairway-<pid>)", "")
+    let _ = cli_path_opt(app, "snapshot", "o", "Export the virtual /k8s tree to a local directory without FUSE (macOS & Linux)", "")
+    let _ = cli_int_opt(app, "tail", "l", "Number of log lines exposed per pod `logs` file", 200)
+    let _ = cli_flag(app, "no-secrets", "X", "Omit `secrets/` from the mounted namespace tree")
+    let _ = cli_path_opt(app, "kubeconfig", "k", "Path to kubeconfig file (defaults to $KUBECONFIG or ~/.kube/config)", "")
+    let _ = cli_opt(app, "api-url", "u", "Direct Kubernetes API URL (e.g. http://127.0.0.1:8001 from kubectl proxy)", "")
+    let _ = cli_flag(app, "tty", "t", "Allocate an interactive PTY for the local command")
+    let _ = cli_allow_passthrough(app, "Local command to run inside the mounted `/k8s` tree after `--` (defaults to `$SHELL`)")
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+    let ns_filter = cli_get(m, "namespace")
+    let mount_opt = cli_get(m, "mount")
+    let snapshot_dir = cli_get(m, "snapshot")
+    let tail_lines = cli_get_int(m, "tail")
+    let no_secrets = cli_has(m, "no-secrets")
+    let kubeconfig_path = cli_get(m, "kubeconfig")
+    let api_url = cli_get(m, "api-url")
+    var use_pty = cli_has(m, "tty")
+    let cfg = k8s_load_config_or_url(kubeconfig_path, api_url)
+    if cfg.ok == 0 {
+        let _ = eprint_str("fairway error: unable to load kubeconfig (set --kubeconfig, $KUBECONFIG, or --api-url)")
+        return 1
+    }
+    var fw = fw_new(cfg, ns_filter, tail_lines, no_secrets)
+    if snapshot_dir.len() > 0 {
+        let count = fw_snapshot_tree(inout fw, "", snapshot_dir, 0)
+        let _ = str_print(f"fairway: exported {count} cluster entries into {snapshot_dir}")
+        return 0
+    }
+    let _ = sys_install_signals()
+    let pid = sys_getpid()
+    var mountpoint = mount_opt
+    var remove_dir = 0
+    if mountpoint.len() == 0 {
+        mountpoint = f"/tmp/back9-fairway-{pid}"
+        remove_dir = 1
+    }
+    let fuse_fd = fw_mount_fuse_private(mountpoint)
+    if fuse_fd < 0 {
+        let _ = eprint_str(f"fairway error: failed to mount FUSE at `{mountpoint}` (errno={sys_last_errno()}; use --snapshot on macOS/FUSE-less hosts)")
+        return 1
+    }
+    fw.local_uid = sys_getuid()
+    fw.local_gid = fw_current_gid()
+    let raw_argv = fw_collect_passthrough_argv()
+    var cmd = ""
+    let cmd_args = svec_new()
+    if svec_len(raw_argv) > 0 {
+        cmd = svec_get(raw_argv, 0)
+        var i = 1
+        while i < svec_len(raw_argv) {
+            let _ = svec_push(cmd_args, svec_get(raw_argv, i))
+            i = i + 1
+        }
+    }
+    if cmd.len() == 0 {
+        let sh_env = env_get("SHELL")
+        if sh_env.len() > 0 {
+            cmd = sh_env
+        } else {
+            cmd = "/bin/sh"
+        }
+        if io_isatty(0) == 1 && io_isatty(1) == 1 {
+            use_pty = 1
+        }
+    }
+    let sh_args = svec_new()
+    let _ = svec_push(sh_args, "-c")
+    let _ = svec_push(sh_args, "cd \"$1\" || exit 126; shift; exec \"$@\"")
+    let _ = svec_push(sh_args, "back9-fairway")
+    let _ = svec_push(sh_args, mountpoint)
+    let _ = svec_push(sh_args, cmd)
+    var ai = 0
+    while ai < svec_len(cmd_args) {
+        let _ = svec_push(sh_args, svec_get(cmd_args, ai))
+        ai = ai + 1
+    }
+    var rows = 24
+    var cols = 80
+    if use_pty == 1 {
+        let tr = sys_tty_rows()
+        let tc = sys_tty_cols()
+        if tr > 0 {
+            rows = tr
+        }
+        if tc > 0 {
+            cols = tc
+        }
+    }
+    var out_fd = -1
+    var err_fd = -1
+    var child_in_fd = -1
+    var child_pty_h = -1
+    var child_proc_h = -1
+    if use_pty == 1 {
+        trusted {
+            child_pty_h = pty_spawn("/bin/sh", sh_args, "/tmp", rows, cols)
+        }
+        if child_pty_h < 0 {
+            let _ = fw_unmount_fuse(mountpoint, fuse_fd, remove_dir)
+            return 127
+        }
+        trusted {
+            out_fd = pty_master_fd(child_pty_h)
+            let _ = fd_set_nonblocking(out_fd, 1)
+        }
+        child_in_fd = out_fd
+    } else {
+        trusted {
+            child_proc_h = proc_spawn("/bin/sh", sh_args, "/tmp", svec_new())
+        }
+        if child_proc_h < 0 {
+            let _ = fw_unmount_fuse(mountpoint, fuse_fd, remove_dir)
+            return 127
+        }
+        trusted {
+            child_in_fd = proc_stdin_fd(child_proc_h)
+            out_fd = proc_stdout_fd(child_proc_h)
+            err_fd = proc_stderr_fd(child_proc_h)
+            let _ = fd_set_nonblocking(out_fd, 1)
+            let _ = fd_set_nonblocking(err_fd, 1)
+        }
+    }
+    var raw_tty = 0
+    if use_pty == 1 && io_isatty(0) == 1 {
+        trusted {
+            if tty_enter_raw(0) == 0 {
+                raw_tty = 1
+            }
+        }
+    }
+    var stdin_open = 0
+    if use_pty == 1 || io_isatty(0) == 0 {
+        stdin_open = 1
+        trusted {
+            let _ = fd_set_nonblocking(0, 1)
+        }
+    }
+    var out_open = 1
+    var err_open = 0
+    if err_fd >= 0 {
+        err_open = 1
+    }
+    var exit_code = -2
+    while true {
+        let sig = sys_poll_signal()
+        if sig == 28 && child_pty_h >= 0 {
+            trusted {
+                let _ = pty_resize(child_pty_h, sys_tty_rows(), sys_tty_cols())
+            }
+        } else if sig == 2 || sig == 15 {
+            var sn = "TERM"
+            if sig == 2 {
+                sn = "INT"
+            }
+            if child_pty_h >= 0 {
+                trusted {
+                    let _ = pty_kill(child_pty_h, sn)
+                }
+            } else if child_proc_h >= 0 {
+                trusted {
+                    let _ = proc_kill(child_proc_h, sn)
+                }
+            }
+        }
+        var did_work = 0
+        if sys_poll_fd(fuse_fd, 0) == 1 {
+            var req = bytes_new()
+            trusted {
+                req = fd_read(fuse_fd, 262144)
+            }
+            if bytes_len(req) >= 40 {
+                let resp = fw_handle_fuse(inout fw, req)
+                if bytes_len(resp) > 0 {
+                    trusted {
+                        let _ = fd_write_all(fuse_fd, resp)
+                    }
+                }
+            }
+            did_work = 1
+        }
+        if out_open == 1 {
+            var chunk = bytes_new()
+            trusted {
+                chunk = fd_read(out_fd, 32768)
+            }
+            if bytes_len(chunk) > 0 {
+                trusted {
+                    let _ = fd_write_all(1, chunk)
+                }
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    out_open = 0
+                }
+            }
+        }
+        if err_open == 1 {
+            var echunk = bytes_new()
+            trusted {
+                echunk = fd_read(err_fd, 32768)
+            }
+            if bytes_len(echunk) > 0 {
+                trusted {
+                    let _ = fd_write_all(2, echunk)
+                }
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    err_open = 0
+                }
+            }
+        }
+        if stdin_open == 1 && child_in_fd >= 0 {
+            var inch = bytes_new()
+            trusted {
+                inch = fd_read(0, 16384)
+            }
+            if bytes_len(inch) > 0 {
+                trusted {
+                    let _ = fd_write_all(child_in_fd, inch)
+                }
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    stdin_open = 0
+                    if child_proc_h >= 0 {
+                        trusted {
+                            let _ = proc_close_stdin(child_proc_h)
+                        }
+                        child_in_fd = -1
+                    }
+                }
+            }
+        }
+        if exit_code == -2 {
+            if child_pty_h >= 0 {
+                trusted {
+                    exit_code = pty_try_wait(child_pty_h)
+                }
+            } else if child_proc_h >= 0 {
+                trusted {
+                    exit_code = proc_try_wait(child_proc_h)
+                }
+            }
+        }
+        if exit_code != -2 && out_open == 0 && err_open == 0 {
+            break
+        }
+        if exit_code != -2 && child_pty_h >= 0 && did_work == 0 {
+            break
+        }
+        if did_work == 0 {
+            if sys_poll_fd(fuse_fd, 2) == 1 {
+                var req = bytes_new()
+                trusted {
+                    req = fd_read(fuse_fd, 262144)
+                }
+                if bytes_len(req) >= 40 {
+                    let resp = fw_handle_fuse(inout fw, req)
+                    if bytes_len(resp) > 0 {
+                        trusted {
+                            let _ = fd_write_all(fuse_fd, resp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if raw_tty == 1 {
+        trusted {
+            let _ = tty_restore(0)
+        }
+    }
+    if child_pty_h >= 0 {
+        trusted {
+            let _ = pty_wait(child_pty_h)
+        }
+    } else if child_proc_h >= 0 {
+        let _ = proc_wait(child_proc_h)
+    }
+    let _ = fw_unmount_fuse(mountpoint, fuse_fd, remove_dir)
+    if exit_code < 0 {
+        return 1
+    }
+    return exit_code
+}

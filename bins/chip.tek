@@ -1,0 +1,817 @@
+//! chip — Mount a remote Kubernetes Pod, Docker/Podman container, or SSH directory locally over 9P2000.L.
+//!
+//! Usage:
+//!   chip k8s://<ns>/<pod>[:<path>] [--ro] [--mount <dir>] [-- <cmd...>]
+//!   chip docker://<container>[:<path>] [--ro] [--sidecar] [-- <cmd...>]
+//!   chip podman://<container>[:<path>] [--ro] [--sidecar] [-- <cmd...>]
+//!   chip [ssh://]<user@host>[:<path>] [--ro] [-- <cmd...>]
+//!   chip <target>[:<path>] --pull <local-dir>
+//!   chip --stub <back9-stub> --remote-root <dir> [--ro] [-- <cmd...>]
+import std::bytes
+import std::fs
+import std::sys_raw
+import back9_mux
+import back9_9p
+import back9_fuse
+import back9_net
+
+fn chip_collect_passthrough_argv() -> StrVec {
+    let out = svec_new()
+    let argc = cli_arg_count()
+    var i = 0
+    var seen = 0
+    while i < argc {
+        let a = cli_arg(i)
+        if seen == 1 {
+            let _ = svec_push(out, a)
+        } else if a.eq("--") == 1 {
+            seen = 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn chip_current_gid() -> i64 {
+    let status = fs_read_str("/proc/self/status")
+    let n = str_split_count(status, "\n")
+    var i = 0
+    while i < n {
+        let line = str_split_get(status, "\n", i)
+        if str_starts_with(line, "Gid:") == 1 {
+            let rest = str_slice(line, 4, line.len()).trim()
+            let first = str_split_get(rest, "\t", 0)
+            let tok = str_split_get(first, " ", 0)
+            return str_to_i64(tok, sys_getuid())
+        }
+        i = i + 1
+    }
+    return sys_getuid()
+}
+
+fn chip_strip_target_base(raw: Str) -> Str {
+    var pfx = ""
+    var rest = raw
+    if str_starts_with(raw, "k8s://") == 1 {
+        pfx = "k8s://"
+        rest = str_slice(raw, 6, raw.len())
+    } else if str_starts_with(raw, "docker://") == 1 {
+        pfx = "docker://"
+        rest = str_slice(raw, 9, raw.len())
+    } else if str_starts_with(raw, "podman://") == 1 {
+        pfx = "podman://"
+        rest = str_slice(raw, 9, raw.len())
+    } else if str_starts_with(raw, "ssh://") == 1 {
+        pfx = "ssh://"
+        rest = str_slice(raw, 6, raw.len())
+    }
+    let col = str_index_of(rest, ":")
+    if col > 0 {
+        return f"{pfx}{str_slice(rest, 0, col)}"
+    }
+    return raw
+}
+
+fn chip_extract_target_path(raw: Str) -> Str {
+    var rest = raw
+    if str_starts_with(raw, "k8s://") == 1 {
+        rest = str_slice(raw, 6, raw.len())
+    } else if str_starts_with(raw, "docker://") == 1 {
+        rest = str_slice(raw, 9, raw.len())
+    } else if str_starts_with(raw, "podman://") == 1 {
+        rest = str_slice(raw, 9, raw.len())
+    } else if str_starts_with(raw, "ssh://") == 1 {
+        rest = str_slice(raw, 6, raw.len())
+    }
+    let col = str_index_of(rest, ":")
+    if col > 0 {
+        return str_slice(rest, col + 1, rest.len())
+    }
+    return ""
+}
+
+fn chip_mount_fuse_private(mountpoint: Str) -> i64
+    needs { SysRaw }
+{
+    let _ = fs_mkdir_all(mountpoint)
+    let uid = sys_getuid()
+    let gid = chip_current_gid()
+    if uid != 0 {
+        var unshared = -1
+        trusted {
+            unshared = sys_unshare(268435456 | 131072)
+        }
+        if unshared == 0 {
+            trusted {
+                let _ = sys_write_id_maps(uid, gid)
+                let _ = sys_mount("", "/", "", 16384 | 262144, "")
+            }
+        }
+    } else {
+        trusted {
+            let _ = sys_unshare(131072)
+            let _ = sys_mount("", "/", "", 16384 | 262144, "")
+        }
+    }
+    var fuse_fd = -1
+    trusted {
+        fuse_fd = sys_fuse_mount(mountpoint, "")
+    }
+    return fuse_fd
+}
+
+fn chip_unmount_fuse(mountpoint: Str, fuse_fd: i64, remove_dir: i64) -> i64
+    needs { SysRaw }
+{
+    if fuse_fd >= 0 {
+        trusted {
+            let _ = fd_close(fuse_fd)
+        }
+    }
+    var um = -1
+    trusted {
+        um = sys_umount(mountpoint, 2)
+    }
+    if um < 0 {
+        let args = svec_new()
+        let _ = svec_push(args, "-u")
+        let _ = svec_push(args, "-z")
+        let _ = svec_push(args, mountpoint)
+        var h = -1
+        trusted {
+            h = proc_spawn("fusermount3", args, "", svec_new())
+        }
+        if h >= 0 {
+            let _ = proc_wait(h)
+        }
+    }
+    if remove_dir == 1 {
+        let _ = fs_rmdir(mountpoint)
+    }
+    return 0
+}
+
+fn chip_drain_fuse_once(inout br: FuseBridge, fuse_fd: i64) -> i64
+    needs { SysRaw }
+{
+    var req = bytes_new()
+    trusted {
+        req = fd_read(fuse_fd, 262144)
+    }
+    if bytes_len(req) < 40 {
+        return 0
+    }
+    let resp = fuse_handle_request(inout br, req)
+    if bytes_len(resp) > 0 {
+        trusted {
+            let _ = fd_write_all(fuse_fd, resp)
+        }
+    }
+    return 1
+}
+
+fn chip_run_k8s_stdio_relay(kubeconfig_path: Str, ns: Str, pod: Str, container: Str, image: Str, existing_ec: Str) -> i64
+    needs { SysRaw }
+{
+    let cfg = k8s_load_config(kubeconfig_path)
+    if cfg.ok == 0 {
+        let _ = eprint_str("chip error: unable to load kubeconfig")
+        return 1
+    }
+    var ec_name = existing_ec
+    if ec_name.len() == 0 {
+        ec_name = k8s_attach_ephemeral_stub(cfg, ns, pod, container, image, "chip")
+        if ec_name.len() == 0 {
+            let _ = eprint_str(f"chip error: failed to attach EphemeralContainer to {ns}/{pod}")
+            return 1
+        }
+    }
+    let exec_path = f"/api/v1/namespaces/{ns}/pods/{pod}/exec?container={ec_name}&stdin=true&stdout=true&stderr=true&tty=false&command=/back9-stub&command=--mode&command=chip&command=--stdio"
+    var ws = k8s_ws_connect(cfg, exec_path)
+    if ws.closed == 1 || ws.handle < 0 {
+        let _ = eprint_str(f"chip error: K8s WebSocket /exec upgrade failed for {ns}/{pod}/{ec_name}")
+        return 1
+    }
+    trusted {
+        let _ = fd_set_nonblocking(0, 1)
+    }
+    var stdin_open = 1
+    while ws.closed == 0 {
+        var did_work = 0
+        if stdin_open == 1 {
+            var chunk = bytes_new()
+            trusted {
+                chunk = fd_read(0, 65536)
+            }
+            if bytes_len(chunk) > 0 {
+                if k8s_ws_send_channel(ws, 0, chunk) < 0 {
+                    break
+                }
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    stdin_open = 0
+                    break
+                }
+            }
+        }
+        let msg = k8s_ws_poll_recv(inout ws, 2)
+        let mn = bytes_len(msg)
+        if mn > 1 {
+            let ch = bytes_get_u8(msg, 0)
+            let body = bytes_slice(msg, 1, mn)
+            if ch == 1 {
+                trusted {
+                    let _ = fd_write_all(1, body)
+                }
+                did_work = 1
+            } else if ch == 2 || ch == 3 {
+                trusted {
+                    let _ = fd_write_all(2, body)
+                }
+                did_work = 1
+            }
+        }
+        if did_work == 0 && ws.closed == 1 {
+            break
+        }
+    }
+    let _ = k8s_ws_close(inout ws)
+    return 0
+}
+
+struct ChipContainerOpts {
+    runtime_bin: Str,
+    container_ref: Str,
+    image: Str,
+    push_stub_opt: Str,
+    arch_opt: Str,
+    force_sidecar: i64,
+}
+
+fn chip_spawn_container_stub(opts: ChipContainerOpts) -> i64
+    needs { SysRaw }
+{
+    let rt = opts.runtime_bin
+    let cname = opts.container_ref
+    let target_arch = mux_container_arch(rt, opts.arch_opt)
+    if opts.force_sidecar == 0 {
+        let local_stub = mux_ensure_linux_stub(opts.push_stub_opt, target_arch, "0.2.1")
+        if local_stub.len() > 0 {
+            let remote_stub = "/tmp/.back9-stub-0.2.1"
+            let cp_args = svec_new()
+            let _ = svec_push(cp_args, "cp")
+            let _ = svec_push(cp_args, local_stub)
+            let _ = svec_push(cp_args, f"{cname}:{remote_stub}")
+            if mux_run_quiet(rt, cp_args) == 0 {
+                let ex_args = svec_new()
+                let _ = svec_push(ex_args, "exec")
+                let _ = svec_push(ex_args, "-i")
+                let _ = svec_push(ex_args, cname)
+                let _ = svec_push(ex_args, remote_stub)
+                let _ = svec_push(ex_args, "--mode")
+                let _ = svec_push(ex_args, "chip")
+                let _ = svec_push(ex_args, "--stdio")
+                var eh = -1
+                trusted {
+                    eh = proc_spawn(rt, ex_args, "", svec_new())
+                }
+                if eh >= 0 {
+                    return eh
+                }
+            }
+        }
+    }
+    let run_args = svec_new()
+    let _ = svec_push(run_args, "run")
+    let _ = svec_push(run_args, "--rm")
+    let _ = svec_push(run_args, "-i")
+    let _ = svec_push(run_args, f"--pid=container:{cname}")
+    let _ = svec_push(run_args, opts.image)
+    let _ = svec_push(run_args, "--mode")
+    let _ = svec_push(run_args, "chip")
+    let _ = svec_push(run_args, "--stdio")
+    var rh = -1
+    trusted {
+        rh = proc_spawn(rt, run_args, "", svec_new())
+    }
+    return rh
+}
+
+struct ChipRunOpts {
+    remote_root: Str,
+    read_only: i64,
+    mount_opt: Str,
+    pull_dir: Str,
+    cmd: Str,
+    cmd_args: StrVec,
+    use_pty: i64,
+}
+
+fn chip_run_session(stub_h: i64, opts: ChipRunOpts) -> i64
+    needs { SysRaw }
+{
+    let _ = sys_install_signals()
+    var wfd = -1
+    var rfd = -1
+    var efd = -1
+    trusted {
+        wfd = proc_stdin_fd(stub_h)
+        rfd = proc_stdout_fd(stub_h)
+        efd = proc_stderr_fd(stub_h)
+        let _ = fd_set_nonblocking(efd, 1)
+    }
+    if wfd < 0 || rfd < 0 {
+        let _ = eprint_str("chip error: invalid stub pipe descriptors")
+        return 1
+    }
+    let hs = bytes_new()
+    let _ = bytes_push_u8(hs, mux_op_handshake())
+    let _ = bytes_push_bytes(hs, bytes_from_str(f"{opts.remote_root}\n{opts.read_only}"))
+    if mux_wire_write(wfd, 0, mux_kind_control(), 0, hs) < 0 {
+        let _ = eprint_str("chip error: failed to send handshake to back9-stub")
+        return 1
+    }
+    let ack = mux_wire_read_raw(rfd)
+    if mux_frame_ok(ack) == 0 {
+        let _ = eprint_str("chip error: back9-stub closed before handshake ACK")
+        let _ = proc_wait(stub_h)
+        return 1
+    }
+    var br = fuse_bridge_new(rfd, wfd)
+    if fuse_ninep_init(inout br) < 0 {
+        let _ = eprint_str("chip error: 9P2000.L initialization failed")
+        let _ = proc_wait(stub_h)
+        return 1
+    }
+    if opts.pull_dir.len() > 0 {
+        let copied = fuse_materialize_9p_tree(inout br, "", opts.pull_dir, 0)
+        let _ = mux_wire_write(wfd, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 0, 0))
+        trusted {
+            let _ = proc_close_stdin(stub_h)
+        }
+        let _ = proc_wait(stub_h)
+        if copied < 0 {
+            let _ = eprint_str(f"chip error: failed to pull remote tree into `{opts.pull_dir}`")
+            return 1
+        }
+        let _ = str_print(f"chip: pulled {copied} entries into {opts.pull_dir}")
+        return 0
+    }
+    let pid = sys_getpid()
+    var mountpoint = opts.mount_opt
+    var remove_dir = 0
+    if mountpoint.len() == 0 {
+        mountpoint = f"/tmp/back9-chip-{pid}"
+        remove_dir = 1
+    }
+    let fuse_fd = chip_mount_fuse_private(mountpoint)
+    if fuse_fd < 0 {
+        let _ = eprint_str(f"chip error: failed to mount FUSE at `{mountpoint}` (errno={sys_last_errno()}; use --pull on macOS/FUSE-less hosts)")
+        let _ = mux_wire_write(wfd, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 0, 0))
+        trusted {
+            let _ = proc_close_stdin(stub_h)
+        }
+        let _ = proc_wait(stub_h)
+        return 1
+    }
+    br.local_uid = sys_getuid()
+    br.local_gid = chip_current_gid()
+    var run_cmd = opts.cmd
+    var use_pty = opts.use_pty
+    if run_cmd.len() == 0 {
+        let sh_env = env_get("SHELL")
+        if sh_env.len() > 0 {
+            run_cmd = sh_env
+        } else {
+            run_cmd = "/bin/sh"
+        }
+        if io_isatty(0) == 1 && io_isatty(1) == 1 {
+            use_pty = 1
+        }
+    }
+    let sh_args = svec_new()
+    let _ = svec_push(sh_args, "-c")
+    let _ = svec_push(sh_args, "cd \"$1\" || exit 126; shift; exec \"$@\"")
+    let _ = svec_push(sh_args, "back9-chip")
+    let _ = svec_push(sh_args, mountpoint)
+    let _ = svec_push(sh_args, run_cmd)
+    var ai = 0
+    while ai < svec_len(opts.cmd_args) {
+        let _ = svec_push(sh_args, svec_get(opts.cmd_args, ai))
+        ai = ai + 1
+    }
+    var rows = 24
+    var cols = 80
+    if use_pty == 1 {
+        let tr = sys_tty_rows()
+        let tc = sys_tty_cols()
+        if tr > 0 {
+            rows = tr
+        }
+        if tc > 0 {
+            cols = tc
+        }
+    }
+    var out_fd = -1
+    var err_fd = -1
+    var child_in_fd = -1
+    var child_pty_h = -1
+    var child_proc_h = -1
+    if use_pty == 1 {
+        trusted {
+            child_pty_h = pty_spawn("/bin/sh", sh_args, "/tmp", rows, cols)
+        }
+        if child_pty_h < 0 {
+            let _ = chip_unmount_fuse(mountpoint, fuse_fd, remove_dir)
+            let _ = mux_wire_write(wfd, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 0, 0))
+            let _ = proc_wait(stub_h)
+            return 127
+        }
+        trusted {
+            out_fd = pty_master_fd(child_pty_h)
+            let _ = fd_set_nonblocking(out_fd, 1)
+        }
+        child_in_fd = out_fd
+    } else {
+        trusted {
+            child_proc_h = proc_spawn("/bin/sh", sh_args, "/tmp", svec_new())
+        }
+        if child_proc_h < 0 {
+            let _ = chip_unmount_fuse(mountpoint, fuse_fd, remove_dir)
+            let _ = mux_wire_write(wfd, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 0, 0))
+            let _ = proc_wait(stub_h)
+            return 127
+        }
+        trusted {
+            child_in_fd = proc_stdin_fd(child_proc_h)
+            out_fd = proc_stdout_fd(child_proc_h)
+            err_fd = proc_stderr_fd(child_proc_h)
+            let _ = fd_set_nonblocking(out_fd, 1)
+            let _ = fd_set_nonblocking(err_fd, 1)
+        }
+    }
+    var raw_tty = 0
+    if use_pty == 1 && io_isatty(0) == 1 {
+        trusted {
+            if tty_enter_raw(0) == 0 {
+                raw_tty = 1
+            }
+        }
+    }
+    var stdin_open = 0
+    if use_pty == 1 || io_isatty(0) == 0 {
+        stdin_open = 1
+        trusted {
+            let _ = fd_set_nonblocking(0, 1)
+        }
+    }
+    var out_open = 1
+    var err_open = 0
+    if err_fd >= 0 {
+        err_open = 1
+    }
+    var exit_code = -2
+    while true {
+        let sig = sys_poll_signal()
+        if sig == 28 && child_pty_h >= 0 {
+            let nr = sys_tty_rows()
+            let nc = sys_tty_cols()
+            trusted {
+                let _ = pty_resize(child_pty_h, nr, nc)
+            }
+        } else if sig == 2 || sig == 15 {
+            var sn = "TERM"
+            if sig == 2 {
+                sn = "INT"
+            }
+            if child_pty_h >= 0 {
+                trusted {
+                    let _ = pty_kill(child_pty_h, sn)
+                }
+            } else if child_proc_h >= 0 {
+                trusted {
+                    let _ = proc_kill(child_proc_h, sn)
+                }
+            }
+        }
+        var did_work = 0
+        if sys_poll_fd(fuse_fd, 0) == 1 {
+            let _ = chip_drain_fuse_once(inout br, fuse_fd)
+            did_work = 1
+        }
+        if out_open == 1 {
+            var chunk = bytes_new()
+            trusted {
+                chunk = fd_read(out_fd, 32768)
+            }
+            if bytes_len(chunk) > 0 {
+                trusted {
+                    let _ = fd_write_all(1, chunk)
+                }
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    out_open = 0
+                }
+            }
+        }
+        if err_open == 1 {
+            var echunk = bytes_new()
+            trusted {
+                echunk = fd_read(err_fd, 32768)
+            }
+            if bytes_len(echunk) > 0 {
+                trusted {
+                    let _ = fd_write_all(2, echunk)
+                }
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    err_open = 0
+                }
+            }
+        }
+        if stdin_open == 1 && child_in_fd >= 0 {
+            var inch = bytes_new()
+            trusted {
+                inch = fd_read(0, 16384)
+            }
+            if bytes_len(inch) > 0 {
+                trusted {
+                    let _ = fd_write_all(child_in_fd, inch)
+                }
+                did_work = 1
+            } else {
+                let e = sys_last_errno()
+                if e != 11 && e != 35 {
+                    stdin_open = 0
+                    if child_proc_h >= 0 {
+                        trusted {
+                            let _ = proc_close_stdin(child_proc_h)
+                        }
+                        child_in_fd = -1
+                    }
+                }
+            }
+        }
+        if exit_code == -2 {
+            if child_pty_h >= 0 {
+                trusted {
+                    exit_code = pty_try_wait(child_pty_h)
+                }
+            } else if child_proc_h >= 0 {
+                trusted {
+                    exit_code = proc_try_wait(child_proc_h)
+                }
+            }
+        }
+        if exit_code != -2 && out_open == 0 && err_open == 0 {
+            break
+        }
+        if exit_code != -2 && child_pty_h >= 0 && did_work == 0 {
+            break
+        }
+        if br.mux_eof == 1 && exit_code != -2 {
+            break
+        }
+        if did_work == 0 {
+            if sys_poll_fd(fuse_fd, 2) == 1 {
+                let _ = chip_drain_fuse_once(inout br, fuse_fd)
+            }
+        }
+    }
+    if raw_tty == 1 {
+        trusted {
+            let _ = tty_restore(0)
+        }
+    }
+    if child_pty_h >= 0 {
+        trusted {
+            let _ = pty_wait(child_pty_h)
+        }
+    } else if child_proc_h >= 0 {
+        let _ = proc_wait(child_proc_h)
+    }
+    let _ = chip_unmount_fuse(mountpoint, fuse_fd, remove_dir)
+    let _ = mux_wire_write(wfd, 0, mux_kind_control(), 0, mux_ctl_encode_u32_2(mux_op_exit(), 0, 0))
+    trusted {
+        let _ = proc_close_stdin(stub_h)
+    }
+    let _ = proc_wait(stub_h)
+    if exit_code < 0 {
+        return 1
+    }
+    return exit_code
+}
+
+pub fn main() -> i64
+    needs { SysRaw }
+{
+    let app = cli_new("chip", "0.2.1", "Mount a remote Pod, Docker/Podman container, or SSH directory locally over 9P2000.L (back9)")
+    let _ = cli_opt(app, "remote-root", "r", "Remote directory path to mount (overrides :path suffix on target)", "")
+    let _ = cli_path_opt(app, "mount", "m", "Local mountpoint directory (default /tmp/back9-chip-<pid>)", "")
+    let _ = cli_flag(app, "ro", "R", "Mount remote directory read-only")
+    let _ = cli_path_opt(app, "pull", "o", "Pull remote directory tree locally over 9P2000.L without FUSE (works on macOS & scratch pods)", "")
+    let _ = cli_path_opt(app, "stub", "S", "Path to local back9-stub binary for live two-process mode", "")
+    let _ = cli_env(app, "stub", "BACK9_STUB")
+    let _ = cli_opt(app, "remote-stub", "B", "Path to back9-stub on remote SSH target (auto-bootstrapped if empty)", "")
+    let _ = cli_path_opt(app, "push-stub", "P", "Upload/inject a local Linux back9-stub over SSH or docker/podman cp", "")
+    let _ = cli_opt(app, "arch", "a", "Target Linux arch for auto-fetched back9-stub (x86_64-linux or aarch64-linux)", "")
+    let _ = cli_opt(app, "container", "c", "Target Kubernetes container name (auto-detected if empty)", "")
+    let _ = cli_env(app, "container", "BACK9_CONTAINER")
+    let _ = cli_opt(app, "image", "i", "Sidecar/EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.1")
+    let _ = cli_opt(app, "ephemeral", "e", "Attach to an already-running ephemeral container name", "")
+    let _ = cli_path_opt(app, "kubeconfig", "k", "Path to kubeconfig file (defaults to $KUBECONFIG or ~/.kube/config)", "")
+    let _ = cli_flag(app, "kubectl", "K", "Use `kubectl exec -i` transport instead of direct TLS WebSocket")
+    let _ = cli_flag(app, "sidecar", "D", "Force sidecar container (`docker/podman run --pid=container:...`) instead of direct cp+exec")
+    let _ = cli_flag(app, "tty", "t", "Allocate an interactive PTY for the local command")
+    let _ = cli_flag(app, "k8s-stdio", "Z", "Internal K8s WebSocket-to-stdio bridge helper")
+    let _ = cli_pos(app, "target", "Remote target (k8s://<ns>/<pod>[:<path>], docker://<c>[:<path>], podman://<c>[:<path>], or [ssh://]user@host[:<path>])", 0)
+    let _ = cli_allow_passthrough(app, "Local command to execute inside the mounted remote directory after `--`")
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+    let target_raw = cli_get(m, "target")
+    let remote_root_opt = cli_get(m, "remote-root")
+    let mount_opt = cli_get(m, "mount")
+    let read_only = cli_has(m, "ro")
+    let pull_dir = cli_get(m, "pull")
+    let stub_path = cli_get(m, "stub")
+    let remote_stub_opt = cli_get(m, "remote-stub")
+    let push_stub_opt = cli_get(m, "push-stub")
+    let arch_opt = cli_get(m, "arch")
+    let container = cli_get(m, "container")
+    let image = cli_get(m, "image")
+    let existing_ec = cli_get(m, "ephemeral")
+    let kubeconfig_path = cli_get(m, "kubeconfig")
+    let use_kubectl = cli_has(m, "kubectl")
+    let force_sidecar = cli_has(m, "sidecar")
+    let use_pty = cli_has(m, "tty")
+    let target_base = chip_strip_target_base(target_raw)
+    if cli_has(m, "k8s-stdio") == 1 {
+        var pod_spec = target_base
+        if str_starts_with(pod_spec, "k8s://") == 1 {
+            pod_spec = str_slice(pod_spec, 6, pod_spec.len())
+        }
+        var ns = "default"
+        var pod = pod_spec
+        let slash = str_index_of(pod_spec, "/")
+        if slash > 0 {
+            ns = str_slice(pod_spec, 0, slash)
+            pod = str_slice(pod_spec, slash + 1, pod_spec.len())
+        }
+        return chip_run_k8s_stdio_relay(kubeconfig_path, ns, pod, container, image, existing_ec)
+    }
+    var remote_root = remote_root_opt
+    if remote_root.len() == 0 {
+        remote_root = chip_extract_target_path(target_raw)
+    }
+    if remote_root.len() == 0 {
+        if stub_path.len() > 0 {
+            remote_root = cwd_str()
+        } else {
+            let sc = mux_target_scheme(target_base)
+            if sc.eq("ssh") == 1 {
+                remote_root = "."
+            } else {
+                remote_root = "/"
+            }
+        }
+    }
+    let raw_argv = chip_collect_passthrough_argv()
+    var cmd = ""
+    let cmd_args = svec_new()
+    if svec_len(raw_argv) > 0 {
+        cmd = svec_get(raw_argv, 0)
+        var i = 1
+        while i < svec_len(raw_argv) {
+            let _ = svec_push(cmd_args, svec_get(raw_argv, i))
+            i = i + 1
+        }
+    }
+    let ropts = ChipRunOpts { remote_root: remote_root, read_only: read_only, mount_opt: mount_opt, pull_dir: pull_dir, cmd: cmd, cmd_args: cmd_args, use_pty: use_pty }
+    if stub_path.len() > 0 {
+        let sargs = svec_new()
+        let _ = svec_push(sargs, "--mode")
+        let _ = svec_push(sargs, "chip")
+        let _ = svec_push(sargs, "--stdio")
+        let _ = svec_push(sargs, "--root")
+        let _ = svec_push(sargs, remote_root)
+        var sh = -1
+        trusted {
+            sh = proc_spawn(stub_path, sargs, "", svec_new())
+        }
+        if sh < 0 {
+            let _ = eprint_str(f"chip error: failed to spawn stub `{stub_path}`")
+            return 1
+        }
+        return chip_run_session(sh, ropts)
+    }
+    if target_base.len() == 0 {
+        let _ = eprint_str("chip error: specify a target (k8s://<ns>/<pod>[:<path>], docker://<c>[:<path>], podman://<c>[:<path>], user@host[:<path>]) or --stub")
+        return 1
+    }
+    let scheme = mux_target_scheme(target_base)
+    if scheme.eq("docker") == 1 || scheme.eq("podman") == 1 {
+        let cref = str_slice(target_base, 9, target_base.len())
+        if cref.len() == 0 {
+            let _ = eprint_str(f"chip error: missing container name in `{target_raw}`")
+            return 1
+        }
+        let copts = ChipContainerOpts { runtime_bin: scheme, container_ref: cref, image: image, push_stub_opt: push_stub_opt, arch_opt: arch_opt, force_sidecar: force_sidecar }
+        let ch = chip_spawn_container_stub(copts)
+        if ch < 0 {
+            let _ = eprint_str(f"chip error: failed to launch `{scheme}` stub for `{cref}`")
+            return 1
+        }
+        return chip_run_session(ch, ropts)
+    }
+    if scheme.eq("ssh") == 1 {
+        var ssh_target = target_base
+        if str_starts_with(ssh_target, "ssh://") == 1 {
+            ssh_target = str_slice(ssh_target, 6, ssh_target.len())
+        }
+        let sh = mux_ssh_spawn_stub(ssh_target, "0.2.1", "chip", remote_stub_opt, push_stub_opt)
+        if sh < 0 {
+            let _ = eprint_str(f"chip error: failed to spawn/bootstrap ssh to `{ssh_target}`")
+            return 1
+        }
+        return chip_run_session(sh, ropts)
+    }
+    var pod_spec = target_base
+    if str_starts_with(pod_spec, "k8s://") == 1 {
+        pod_spec = str_slice(pod_spec, 6, pod_spec.len())
+    }
+    var ns = "default"
+    var pod = pod_spec
+    let slash = str_index_of(pod_spec, "/")
+    if slash > 0 {
+        ns = str_slice(pod_spec, 0, slash)
+        pod = str_slice(pod_spec, slash + 1, pod_spec.len())
+    }
+    if use_kubectl == 1 {
+        var cname = container
+        if existing_ec.len() > 0 {
+            cname = existing_ec
+        }
+        let kargs = svec_new()
+        let _ = svec_push(kargs, "exec")
+        let _ = svec_push(kargs, "-i")
+        let _ = svec_push(kargs, "-n")
+        let _ = svec_push(kargs, ns)
+        let _ = svec_push(kargs, pod)
+        if cname.len() > 0 {
+            let _ = svec_push(kargs, "-c")
+            let _ = svec_push(kargs, cname)
+        }
+        let _ = svec_push(kargs, "--")
+        let _ = svec_push(kargs, "/back9-stub")
+        let _ = svec_push(kargs, "--mode")
+        let _ = svec_push(kargs, "chip")
+        let _ = svec_push(kargs, "--stdio")
+        var kh = -1
+        trusted {
+            kh = proc_spawn("kubectl", kargs, "", svec_new())
+        }
+        if kh < 0 {
+            let _ = eprint_str("chip error: failed to spawn `kubectl exec`")
+            return 1
+        }
+        return chip_run_session(kh, ropts)
+    }
+    var self_bin = fs_realpath("/proc/self/exe")
+    if self_bin.len() == 0 {
+        self_bin = cli_arg(0)
+    }
+    let rargs = svec_new()
+    let _ = svec_push(rargs, "--k8s-stdio")
+    if kubeconfig_path.len() > 0 {
+        let _ = svec_push(rargs, "--kubeconfig")
+        let _ = svec_push(rargs, kubeconfig_path)
+    }
+    if container.len() > 0 {
+        let _ = svec_push(rargs, "--container")
+        let _ = svec_push(rargs, container)
+    }
+    if existing_ec.len() > 0 {
+        let _ = svec_push(rargs, "--ephemeral")
+        let _ = svec_push(rargs, existing_ec)
+    }
+    let _ = svec_push(rargs, "--image")
+    let _ = svec_push(rargs, image)
+    let _ = svec_push(rargs, f"k8s://{ns}/{pod}")
+    var rh = -1
+    trusted {
+        rh = proc_spawn(self_bin, rargs, "", svec_new())
+    }
+    if rh < 0 {
+        let _ = eprint_str("chip error: failed to spawn K8s WebSocket relay")
+        return 1
+    }
+    return chip_run_session(rh, ropts)
+}

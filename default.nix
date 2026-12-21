@@ -30,12 +30,16 @@ let
       "fore"
       "wedge"
       "hook"
+      "chip"
+      "slice"
+      "fairway"
+      "scramble"
       "back9-stub"
     ];
     doInstallCheck = true;
     installCheckPhase = ''
       runHook preInstallCheck
-      for bin in fore wedge hook back9-stub; do
+      for bin in fore wedge hook chip slice fairway scramble back9-stub; do
         "$out/bin/$bin" --version | grep -F "${version}"
         "$out/bin/$bin" --completions bash >/dev/null
       done

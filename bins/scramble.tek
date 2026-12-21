@@ -1,0 +1,505 @@
+//! scramble — Selector-wide multi-pod & multi-container mux fan-out (`ps`, `logs`, `exec`).
+//!
+//! Usage:
+//!   scramble ps k8s://<ns>[/<selector>]
+//!   scramble logs k8s://<ns>[/<selector>] [--tail 50] [-f|--follow] [--since <s>] [--container <c>]
+//!   scramble exec k8s://<ns>[/<selector>] [--container <c>] [--kubectl] -- <cmd...>
+//!   scramble ps|logs|exec docker://[name-filter] | podman://[name-filter]
+import std::bytes
+import std::fs
+import std::sys_raw
+import back9_mux
+import back9_net
+
+fn scr_collect_passthrough_argv() -> StrVec {
+    let out = svec_new()
+    let argc = cli_arg_count()
+    var i = 0
+    var seen = 0
+    while i < argc {
+        let a = cli_arg(i)
+        if seen == 1 {
+            let _ = svec_push(out, a)
+        } else if a.eq("--") == 1 {
+            seen = 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn scr_color_prefix(idx: i64, name: Str, no_color: i64) -> Str {
+    if no_color == 1 {
+        return f"[{name}] "
+    }
+    let c = idx % 6
+    var code = "36"
+    if c == 1 {
+        code = "32"
+    } else if c == 2 {
+        code = "33"
+    } else if c == 3 {
+        code = "35"
+    } else if c == 4 {
+        code = "34"
+    } else if c == 5 {
+        code = "96"
+    }
+    return f"\x1b[1;{code}m[{name}]\x1b[0m "
+}
+
+fn scr_print_prefixed(prefix: Str, text: Str) -> i64 {
+    if text.len() == 0 {
+        return 0
+    }
+    let n = str_split_count(text, "\n")
+    var i = 0
+    while i < n {
+        let line = str_split_get(text, "\n", i)
+        if line.len() > 0 || i + 1 < n {
+            let _ = str_print(f"{prefix}{line}")
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn scr_pad(s: Str, width: i64) -> Str {
+    var out = s
+    while out.len() < width {
+        out = f"{out} "
+    }
+    return out
+}
+
+fn scr_run_capture(bin: Str, args: StrVec) -> Str
+    needs { SysRaw }
+{
+    var h = -1
+    trusted {
+        h = proc_spawn(bin, args, "", svec_new())
+    }
+    if h < 0 {
+        return ""
+    }
+    let out_b = bytes_new()
+    trusted {
+        let ofd = proc_stdout_fd(h)
+        let _ = proc_close_stdin(h)
+        while true {
+            let c = fd_read(ofd, 8192)
+            if bytes_len(c) == 0 {
+                break
+            }
+            let _ = bytes_push_bytes(out_b, c)
+        }
+    }
+    let _ = proc_wait(h)
+    return bytes_to_str(out_b)
+}
+
+fn scr_list_k8s_pods(cfg: K8sConfig, ns: Str, selector: Str) -> StrVec {
+    var path = f"/api/v1/namespaces/{ns}/pods"
+    if selector.len() > 0 {
+        path = f"{path}?labelSelector={k8s_url_encode(selector)}"
+    }
+    let resp = k8s_http_request(cfg, "GET", path, "", "")
+    if resp.status < 200 || resp.status >= 300 {
+        return svec_new()
+    }
+    return k8s_json_extract_items(resp.body)
+}
+
+fn scr_list_docker_containers(rt: Str, filter_str: Str) -> StrVec
+    needs { SysRaw }
+{
+    let args = svec_new()
+    let _ = svec_push(args, "ps")
+    let _ = svec_push(args, "--format")
+    let _ = svec_push(args, "{{.Names}}\t{{.Status}}\t{{.Image}}")
+    if filter_str.len() > 0 {
+        let _ = svec_push(args, "--filter")
+        if filter_str.contains("=") == 1 {
+            let _ = svec_push(args, f"label={filter_str}")
+        } else {
+            let _ = svec_push(args, f"name={filter_str}")
+        }
+    }
+    let raw = scr_run_capture(rt, args)
+    let out = svec_new()
+    let n = str_split_count(raw, "\n")
+    var i = 0
+    while i < n {
+        let line = str_split_get(raw, "\n", i).trim()
+        if line.len() > 0 {
+            let _ = svec_push(out, line)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn scr_exec_k8s_ws(cfg: K8sConfig, ns: Str, pod: Str, container: Str, cmd_argv: StrVec, prefix: Str) -> i64
+    needs { SysRaw }
+{
+    var q = f"/api/v1/namespaces/{ns}/pods/{pod}/exec?stdin=false&stdout=true&stderr=true&tty=false"
+    if container.len() > 0 {
+        q = f"{q}&container={k8s_url_encode(container)}"
+    }
+    var i = 0
+    while i < svec_len(cmd_argv) {
+        q = f"{q}&command={k8s_url_encode(svec_get(cmd_argv, i))}"
+        i = i + 1
+    }
+    var ws = k8s_ws_connect(cfg, q)
+    if ws.closed == 1 || ws.handle < 0 {
+        let _ = eprint_str(f"{prefix}error: WebSocket /exec failed")
+        return 1
+    }
+    let out_acc = bytes_new()
+    let err_acc = bytes_new()
+    var exit_code = 0
+    var idle = 0
+    while ws.closed == 0 && idle < 1500 {
+        let msg = k8s_ws_poll_recv(inout ws, 10)
+        let mn = bytes_len(msg)
+        if mn > 1 {
+            idle = 0
+            let ch = bytes_get_u8(msg, 0)
+            let body = bytes_slice(msg, 1, mn)
+            if ch == 1 {
+                let _ = bytes_push_bytes(out_acc, body)
+            } else if ch == 2 {
+                let _ = bytes_push_bytes(err_acc, body)
+            } else if ch == 3 {
+                let st = bytes_to_str(body)
+                if st.contains("\"status\":\"Failure\"") == 1 {
+                    exit_code = 1
+                }
+            }
+        } else {
+            idle = idle + 1
+        }
+    }
+    let _ = k8s_ws_close(inout ws)
+    if bytes_len(out_acc) > 0 {
+        let _ = scr_print_prefixed(prefix, bytes_to_str(out_acc))
+    }
+    if bytes_len(err_acc) > 0 {
+        let _ = scr_print_prefixed(prefix, bytes_to_str(err_acc))
+    }
+    return exit_code
+}
+
+fn scr_exec_proc_tagged(bin: Str, args: StrVec, prefix: Str) -> i64
+    needs { SysRaw }
+{
+    var h = -1
+    trusted {
+        h = proc_spawn(bin, args, "", svec_new())
+    }
+    if h < 0 {
+        let _ = eprint_str(f"{prefix}error: failed to spawn `{bin}`")
+        return 1
+    }
+    let out_b = bytes_new()
+    let err_b = bytes_new()
+    trusted {
+        let _ = proc_close_stdin(h)
+        let ofd = proc_stdout_fd(h)
+        let efd = proc_stderr_fd(h)
+        while true {
+            let c = fd_read(ofd, 8192)
+            if bytes_len(c) == 0 {
+                break
+            }
+            let _ = bytes_push_bytes(out_b, c)
+        }
+        while true {
+            let c = fd_read(efd, 8192)
+            if bytes_len(c) == 0 {
+                break
+            }
+            let _ = bytes_push_bytes(err_b, c)
+        }
+    }
+    let rc = proc_wait(h)
+    if bytes_len(out_b) > 0 {
+        let _ = scr_print_prefixed(prefix, bytes_to_str(out_b))
+    }
+    if bytes_len(err_b) > 0 {
+        let _ = scr_print_prefixed(prefix, bytes_to_str(err_b))
+    }
+    return rc
+}
+
+fn scr_hash_str(s: Str) -> i64 {
+    let b = bytes_from_str(s)
+    let n = bytes_len(b)
+    var h = 1469598103934665603
+    var i = 0
+    while i < n {
+        h = (h ^ bytes_get_u8(b, i)) * 1099511628211
+        i = i + 1
+    }
+    return h
+}
+
+pub fn main() -> i64
+    needs { SysRaw }
+{
+    let app = cli_new("scramble", "0.2.1", "Selector-wide multi-pod & multi-container fan-out (`ps`, `logs`, `exec`) (back9)")
+    let _ = cli_opt(app, "namespace", "n", "Kubernetes namespace (overrides k8s://<ns>/...)", "")
+    let _ = cli_env(app, "namespace", "BACK9_NAMESPACE")
+    let _ = cli_opt(app, "selector", "l", "Kubernetes label selector (e.g. `app=api,env=prod`) or Docker name/label filter", "")
+    let _ = cli_opt(app, "container", "c", "Target container name inside each pod (auto-detected if empty)", "")
+    let _ = cli_int_opt(app, "tail", "T", "Number of historical log lines per pod for `logs`", 50)
+    let _ = cli_int_opt(app, "since", "S", "Only return logs newer than this many seconds", 0)
+    let _ = cli_flag(app, "follow", "f", "Continuously follow logs across all matching pods (discovers new pods)")
+    let _ = cli_flag(app, "no-color", "C", "Disable ANSI color prefixes")
+    let _ = cli_path_opt(app, "kubeconfig", "k", "Path to kubeconfig file (defaults to $KUBECONFIG or ~/.kube/config)", "")
+    let _ = cli_opt(app, "api-url", "u", "Direct Kubernetes API URL (e.g. http://127.0.0.1:8001 from kubectl proxy)", "")
+    let _ = cli_flag(app, "kubectl", "K", "Use `kubectl exec` instead of direct TLS WebSocket for `exec`")
+    let _ = cli_pos(app, "action", "Action: `ps`, `logs`, or `exec`", 1)
+    let _ = cli_pos(app, "target", "Target (`k8s://<ns>[/<selector>]`, `docker://[filter]`, or `podman://[filter]`)", 0)
+    let _ = cli_allow_passthrough(app, "Command to execute on every matching pod/container after `--` (for `exec`)")
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+    let action = cli_get(m, "action")
+    if action.eq("ps") == 0 && action.eq("logs") == 0 && action.eq("exec") == 0 {
+        let _ = eprint_str(f"scramble error: unknown action `{action}` (expected `ps`, `logs`, or `exec`)")
+        return 1
+    }
+    let target_arg = cli_get(m, "target")
+    let ns_opt = cli_get(m, "namespace")
+    let sel_opt = cli_get(m, "selector")
+    let container_opt = cli_get(m, "container")
+    let tail_lines = cli_get_int(m, "tail")
+    let since_sec = cli_get_int(m, "since")
+    let follow = cli_has(m, "follow")
+    let no_color = cli_has(m, "no-color")
+    let kubeconfig_path = cli_get(m, "kubeconfig")
+    let api_url = cli_get(m, "api-url")
+    let use_kubectl = cli_has(m, "kubectl")
+    let cmd_argv = scr_collect_passthrough_argv()
+    if str_starts_with(target_arg, "docker://") == 1 || str_starts_with(target_arg, "podman://") == 1 {
+        var rt = "docker"
+        if str_starts_with(target_arg, "podman://") == 1 {
+            rt = "podman"
+        }
+        var flt = str_slice(target_arg, 9, target_arg.len())
+        if sel_opt.len() > 0 {
+            flt = sel_opt
+        }
+        let rows = scr_list_docker_containers(rt, flt)
+        if svec_len(rows) == 0 {
+            let _ = eprint_str(f"scramble: no running `{rt}` containers matched `{flt}`")
+            return 1
+        }
+        if action.eq("ps") == 1 {
+            let h0 = scr_pad("CONTAINER", 28)
+            let h1 = scr_pad("STATUS", 24)
+            let _ = str_print(f"{h0}{h1}IMAGE")
+            var i = 0
+            while i < svec_len(rows) {
+                let row = svec_get(rows, i)
+                let nm = str_split_get(row, "\t", 0)
+                let st = str_split_get(row, "\t", 1)
+                let im = str_split_get(row, "\t", 2)
+                let _ = str_print(f"{scr_pad(nm, 28)}{scr_pad(st, 24)}{im}")
+                i = i + 1
+            }
+            return 0
+        }
+        if action.eq("logs") == 1 {
+            var i = 0
+            while i < svec_len(rows) {
+                let nm = str_split_get(svec_get(rows, i), "\t", 0)
+                let largs = svec_new()
+                let _ = svec_push(largs, "logs")
+                let _ = svec_push(largs, "--tail")
+                let _ = svec_push(largs, str_from_i64(tail_lines))
+                let _ = svec_push(largs, nm)
+                let _ = scr_exec_proc_tagged(rt, largs, scr_color_prefix(i, nm, no_color))
+                i = i + 1
+            }
+            return 0
+        }
+        if svec_len(cmd_argv) == 0 {
+            let _ = eprint_str("scramble error: `exec` requires a command after `--`")
+            return 1
+        }
+        var ok_n = 0
+        var i = 0
+        let total = svec_len(rows)
+        while i < total {
+            let nm = str_split_get(svec_get(rows, i), "\t", 0)
+            let eargs = svec_new()
+            let _ = svec_push(eargs, "exec")
+            let _ = svec_push(eargs, nm)
+            var ci = 0
+            while ci < svec_len(cmd_argv) {
+                let _ = svec_push(eargs, svec_get(cmd_argv, ci))
+                ci = ci + 1
+            }
+            let rc = scr_exec_proc_tagged(rt, eargs, scr_color_prefix(i, nm, no_color))
+            if rc == 0 {
+                ok_n = ok_n + 1
+            }
+            i = i + 1
+        }
+        let _ = eprint_str(f"scramble: {ok_n}/{total} containers succeeded")
+        if ok_n == total {
+            return 0
+        }
+        return 1
+    }
+    var ns = "default"
+    var selector = ""
+    if target_arg.len() > 0 {
+        var rest = target_arg
+        if str_starts_with(rest, "k8s://") == 1 {
+            rest = str_slice(rest, 6, rest.len())
+        }
+        let slash = str_index_of(rest, "/")
+        if slash > 0 {
+            ns = str_slice(rest, 0, slash)
+            selector = str_slice(rest, slash + 1, rest.len())
+        } else if rest.contains("=") == 1 {
+            selector = rest
+        } else {
+            ns = rest
+        }
+    }
+    if ns_opt.len() > 0 {
+        ns = ns_opt
+    }
+    if sel_opt.len() > 0 {
+        selector = sel_opt
+    }
+    let cfg = k8s_load_config_or_url(kubeconfig_path, api_url)
+    if cfg.ok == 0 {
+        let _ = eprint_str("scramble error: unable to load kubeconfig (set --kubeconfig, $KUBECONFIG, or --api-url)")
+        return 1
+    }
+    let pods = scr_list_k8s_pods(cfg, ns, selector)
+    if svec_len(pods) == 0 {
+        let _ = eprint_str(f"scramble: no pods found in namespace `{ns}` (selector=`{selector}`)")
+        return 1
+    }
+    if action.eq("ps") == 1 {
+        let h0 = scr_pad("POD", 32)
+        let h1 = scr_pad("PHASE", 12)
+        let h2 = scr_pad("IP", 16)
+        let h3 = scr_pad("NODE", 20)
+        let _ = str_print(f"{h0}{h1}{h2}{h3}CONTAINER")
+        var i = 0
+        while i < svec_len(pods) {
+            let sum = k8s_json_pod_summary(svec_get(pods, i))
+            let p0 = str_split_get(sum, "\t", 0)
+            let p1 = str_split_get(sum, "\t", 1)
+            let p2 = str_split_get(sum, "\t", 2)
+            let p3 = str_split_get(sum, "\t", 3)
+            let p4 = str_split_get(sum, "\t", 4)
+            let _ = str_print(f"{scr_pad(p0, 32)}{scr_pad(p1, 12)}{scr_pad(p2, 16)}{scr_pad(p3, 20)}{p4}")
+            i = i + 1
+        }
+        return 0
+    }
+    if action.eq("logs") == 1 {
+        let _ = sys_install_signals()
+        let seen_len = map_new()
+        while true {
+            let cur_pods = scr_list_k8s_pods(cfg, ns, selector)
+            var i = 0
+            while i < svec_len(cur_pods) {
+                let item = svec_get(cur_pods, i)
+                let pod_name = k8s_json_extract_metadata_name(item)
+                var cname = container_opt
+                if cname.len() == 0 {
+                    cname = k8s_extract_first_container_name(item)
+                }
+                var lpath = f"/api/v1/namespaces/{ns}/pods/{pod_name}/log?tailLines={tail_lines}"
+                if cname.len() > 0 {
+                    lpath = f"{lpath}&container={k8s_url_encode(cname)}"
+                }
+                if since_sec > 0 {
+                    lpath = f"{lpath}&sinceSeconds={since_sec}"
+                }
+                let resp = k8s_http_request(cfg, "GET", lpath, "", "")
+                if resp.status >= 200 && resp.status < 300 {
+                    let h = scr_hash_str(pod_name)
+                    let prev = map_get(seen_len, h, 0)
+                    let cur_len = resp.body.len()
+                    if cur_len > prev {
+                        let delta = str_slice(resp.body, prev, cur_len)
+                        let _ = scr_print_prefixed(scr_color_prefix(i, pod_name, no_color), delta)
+                        let _ = map_set(seen_len, h, cur_len)
+                    }
+                }
+                i = i + 1
+            }
+            if follow == 0 {
+                break
+            }
+            var slept = 0
+            while slept < 50 {
+                let sig = sys_poll_signal()
+                if sig == 2 || sig == 15 {
+                    return 0
+                }
+                let _ = sys_poll_fd(0, 20)
+                slept = slept + 1
+            }
+        }
+        return 0
+    }
+    if svec_len(cmd_argv) == 0 {
+        let _ = eprint_str("scramble error: `exec` requires a command after `--`")
+        return 1
+    }
+    var ok_n = 0
+    var i = 0
+    let total = svec_len(pods)
+    while i < total {
+        let item = svec_get(pods, i)
+        let pod_name = k8s_json_extract_metadata_name(item)
+        var cname = container_opt
+        if cname.len() == 0 {
+            cname = k8s_extract_first_container_name(item)
+        }
+        let pfx = scr_color_prefix(i, pod_name, no_color)
+        var rc = 1
+        if use_kubectl == 1 {
+            let kargs = svec_new()
+            let _ = svec_push(kargs, "exec")
+            let _ = svec_push(kargs, "-n")
+            let _ = svec_push(kargs, ns)
+            let _ = svec_push(kargs, pod_name)
+            if cname.len() > 0 {
+                let _ = svec_push(kargs, "-c")
+                let _ = svec_push(kargs, cname)
+            }
+            let _ = svec_push(kargs, "--")
+            var ci = 0
+            while ci < svec_len(cmd_argv) {
+                let _ = svec_push(kargs, svec_get(cmd_argv, ci))
+                ci = ci + 1
+            }
+            rc = scr_exec_proc_tagged("kubectl", kargs, pfx)
+        } else {
+            rc = scr_exec_k8s_ws(cfg, ns, pod_name, cname, cmd_argv, pfx)
+        }
+        if rc == 0 {
+            ok_n = ok_n + 1
+        }
+        i = i + 1
+    }
+    let _ = eprint_str(f"scramble: {ok_n}/{total} pods succeeded")
+    if ok_n == total {
+        return 0
+    }
+    return 1
+}
