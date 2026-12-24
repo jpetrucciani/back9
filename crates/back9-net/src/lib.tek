@@ -721,7 +721,7 @@ pub fn k8s_http_request(cfg: K8sConfig, method: Str, path: Str, content_type: St
         ct = f"Content-Type: {content_type}\r\n"
     }
     let body_b = bytes_from_str(body)
-    let req = f"{method} {full_path} HTTP/1.1\r\nHost: {cfg.host}:{cfg.port}\r\nUser-Agent: back9/0.2.3\r\nAccept: application/json\r\n{auth}{ct}Content-Length: {bytes_len(body_b)}\r\nConnection: close\r\n\r\n{body}"
+    let req = f"{method} {full_path} HTTP/1.1\r\nHost: {cfg.host}:{cfg.port}\r\nUser-Agent: back9/0.2.4\r\nAccept: application/json\r\n{auth}{ct}Content-Length: {bytes_len(body_b)}\r\nConnection: close\r\n\r\n{body}"
     let req_buf = buf_from_str(req)
     let rx_buf = buf_new(4096)
     var is_tls = 0
@@ -913,7 +913,7 @@ fn k8s_ws_connect_once(cfg: K8sConfig, path: Str, quiet: i64) -> K8sWsConn {
     if cfg.bearer_token.len() > 0 {
         auth = f"Authorization: Bearer {cfg.bearer_token}\r\n"
     }
-    let req = f"GET {full_path} HTTP/1.1\r\nHost: {cfg.host}:{cfg.port}\r\nOrigin: {cfg.scheme}://{cfg.host}:{cfg.port}\r\nUser-Agent: back9/0.2.3\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: v4.channel.k8s.io\r\n{auth}\r\n"
+    let req = f"GET {full_path} HTTP/1.1\r\nHost: {cfg.host}:{cfg.port}\r\nOrigin: {cfg.scheme}://{cfg.host}:{cfg.port}\r\nUser-Agent: back9/0.2.4\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: v4.channel.k8s.io\r\n{auth}\r\n"
     var is_tls = 0
     var h = -1
     var fd = -1

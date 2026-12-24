@@ -1244,7 +1244,7 @@ fn stub_serve_stdio_dispatch(mode: Str, force_tier3: i64, root_dir: Str) -> i64
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("back9-stub", "0.2.3", "Tiny static remote sidecar for fore, wedge, hook, chip, and slice")
+    let app = cli_new("back9-stub", "0.2.4", "Tiny static remote sidecar for fore, wedge, hook, chip, and slice")
     let _ = cli_opt(app, "mode", "m", "Operating mode", "fore")
     let _ = cli_choices(app, "mode", "fore,wedge,hook,chip,slice")
     let _ = cli_env(app, "mode", "BACK9_MODE")
