@@ -87,4 +87,11 @@ in
 (env.overrideAttrs (old: {
   inherit name;
   env = (old.env or { }) // envVars;
-})) // { inherit pkg scripts; }
+})) // {
+  inherit pkg scripts;
+  ciTools = pkgs.buildEnv {
+    name = "back9-ci-tools";
+    paths = [ pkgs.tektite pkgs.python3 ];
+    pathsToLink = [ "/bin" ];
+  };
+}

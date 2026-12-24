@@ -24,15 +24,23 @@ jobs:
         with:
           cache: true
 
-      - name: Format, check, lint, version sync & test
-        shell: nix-shell --run "bash {0}"
+      - name: Install pinned Tektite and Python
+        shell: bash
         run: |
-          set -euo pipefail
+          tools="$(nix-build --no-out-link -A ciTools)"
+          echo "$tools/bin" >> "$GITHUB_PATH"
 
+      - name: Check formatting
+        shell: bash
+        run: |
+          tektite --version
           for f in bins/*.tek crates/*/src/*.tek tests/*.tek; do
             tektite fmt --check "$f"
           done
 
+      - name: Check and lint all binaries
+        shell: bash
+        run: |
           for b in bins/*.tek; do
             tektite check --allow-sys-raw "$b"
             tektite lint --json "$b" | python3 -c '
@@ -51,6 +59,9 @@ jobs:
           '
           done
 
+      - name: Verify CLI versions
+        shell: bash
+        run: |
           python3 - <<'PY'
           import pathlib, re, sys, tomllib
           version = tomllib.loads(pathlib.Path("tektite.toml").read_text(encoding="utf-8"))["package"]["version"]
@@ -63,8 +74,11 @@ jobs:
           print(f"Verified all CLI versions match tektite.toml ({version}).")
           PY
 
-          tektite test .
-          tektite test --doc .
+      - name: Run tests
+        run: tektite test .
+
+      - name: Run doc tests
+        run: tektite test --doc .
 
   nix-build:
     name: Nix buildTektite (${{ matrix.os }})
