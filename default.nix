@@ -1,9 +1,9 @@
 { pkgs ? import
     (fetchTarball {
       # nixup: pin=jpetrucciani/nix;
-      name = "jpetrucciani-2026-12-20";
-      url = "https://github.com/jpetrucciani/nix/archive/021a9f4c80a20174e91f107fc798be75f877e8b9.tar.gz";
-      sha256 = "0j09x4pfm9ng1ac85hd5rnfvdy06fb2ns8hn2dsglg0nn2dy144d";
+      name = "jpetrucciani-2026-12-24";
+      url = "https://github.com/jpetrucciani/nix/archive/ee2269e2cc99cd06a412a4fc29fdbdd8dfcec80a.tar.gz";
+      sha256 = "17adikmhjb1lwnva81xric2yqxck02lnfnqlfnlr1vmr0yhlni29";
     })
     { }
 

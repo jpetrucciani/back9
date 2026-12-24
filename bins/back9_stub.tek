@@ -530,22 +530,19 @@ fn stub_run_wedge_session(exec_payload: Bytes, force_tier3: i64) -> i64
         mountpoint = "/nix/store"
     }
     let root_entries = fuse_ninep_list_dir(inout br, "")
-    var bin_path = ""
-    var lib_path = ""
+    let bin_dirs = svec_new()
+    let lib_dirs = svec_new()
     var ei = 0
     while ei < svec_len(root_entries) {
         let ename = svec_get(root_entries, ei)
-        let bdir = f"{mountpoint}/{ename}/bin"
-        let ldir = f"{mountpoint}/{ename}/lib"
-        if bin_path.len() == 0 {
-            bin_path = bdir
-            lib_path = ldir
-        } else {
-            bin_path = f"{bin_path}:{bdir}"
-            lib_path = f"{lib_path}:{ldir}"
-        }
+        let _ = svec_push(bin_dirs, f"{mountpoint}/{ename}/bin")
+        let _ = svec_push(lib_dirs, f"{mountpoint}/{ename}/lib")
         ei = ei + 1
     }
+    var bin_path = svec_join(bin_dirs, ":")
+    let lib_path = svec_join(lib_dirs, ":")
+    let _ = svec_free(bin_dirs)
+    let _ = svec_free(lib_dirs)
     let exec_rel = stub_resolve_wedge_rel(inout br, root_entries, cmd)
     var exec_cmd = cmd
     if exec_rel.len() > 0 {
