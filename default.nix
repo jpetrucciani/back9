@@ -2,8 +2,8 @@
     (fetchTarball {
       # nixup: pin=jpetrucciani/nix;
       name = "jpetrucciani-2026-12-24";
-      url = "https://github.com/jpetrucciani/nix/archive/e58f81e4c1e918efd8733761e80b75698613ec3b.tar.gz";
-      sha256 = "1zh0rmlv59q26kqrpcb42ys7dzfbslf8yfi9i3s1zb7m19x95n45";
+      url = "https://github.com/jpetrucciani/nix/archive/bc3741ca44354686661688676afb87856c1663d2.tar.gz";
+      sha256 = "1b7dabm52i94y11cwq5rhbiiqs8d1i4a0blxgnvaidnmfazczmcz";
     })
     { }
 
@@ -89,9 +89,4 @@ in
   env = (old.env or { }) // envVars;
 })) // {
   inherit pkg scripts;
-  ciTools = pkgs.buildEnv {
-    name = "back9-ci-tools";
-    paths = [ pkgs.tektite pkgs.python3 ];
-    pathsToLink = [ "/bin" ];
-  };
 }
