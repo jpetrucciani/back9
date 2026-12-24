@@ -8,7 +8,6 @@
 import std::bytes
 import std::fs
 import std::sys_raw
-import back9_mux
 import back9_net
 
 fn scr_collect_passthrough_argv() -> StrVec {
@@ -65,11 +64,7 @@ fn scr_print_prefixed(prefix: Str, text: Str) -> i64 {
 }
 
 fn scr_pad(s: Str, width: i64) -> Str {
-    var out = s
-    while out.len() < width {
-        out = f"{out} "
-    }
-    return out
+    return str_pad_right(s, width)
 }
 
 fn scr_run_capture(bin: Str, args: StrVec) -> Str
@@ -143,15 +138,18 @@ fn scr_list_docker_containers(rt: Str, filter_str: Str) -> StrVec
 fn scr_exec_k8s_ws(cfg: K8sConfig, ns: Str, pod: Str, container: Str, cmd_argv: StrVec, prefix: Str) -> i64
     needs { SysRaw }
 {
-    var q = f"/api/v1/namespaces/{ns}/pods/{pod}/exec?stdin=false&stdout=true&stderr=true&tty=false"
+    let parts = svec_new()
+    let _ = svec_push(parts, f"/api/v1/namespaces/{ns}/pods/{pod}/exec?stdin=false&stdout=true&stderr=true&tty=false")
     if container.len() > 0 {
-        q = f"{q}&container={k8s_url_encode(container)}"
+        let _ = svec_push(parts, f"container={k8s_url_encode(container)}")
     }
     var i = 0
     while i < svec_len(cmd_argv) {
-        q = f"{q}&command={k8s_url_encode(svec_get(cmd_argv, i))}"
+        let _ = svec_push(parts, f"command={k8s_url_encode(svec_get(cmd_argv, i))}")
         i = i + 1
     }
+    let q = svec_join(parts, "&")
+    let _ = svec_free(parts)
     var ws = k8s_ws_connect(cfg, q)
     if ws.closed == 1 || ws.handle < 0 {
         let _ = eprint_str(f"{prefix}error: WebSocket /exec failed")
@@ -415,6 +413,9 @@ pub fn main() -> i64
     if action.eq("logs") == 1 {
         let _ = sys_install_signals()
         let seen_len = map_new()
+        defer {
+            let _ = map_free(seen_len)
+        }
         while true {
             let cur_pods = scr_list_k8s_pods(cfg, ns, selector)
             var i = 0
@@ -425,13 +426,15 @@ pub fn main() -> i64
                 if cname.len() == 0 {
                     cname = k8s_extract_first_container_name(item)
                 }
-                var lpath = f"/api/v1/namespaces/{ns}/pods/{pod_name}/log?tailLines={tail_lines}"
+                var container_param = ""
                 if cname.len() > 0 {
-                    lpath = f"{lpath}&container={k8s_url_encode(cname)}"
+                    container_param = f"&container={k8s_url_encode(cname)}"
                 }
+                var since_param = ""
                 if since_sec > 0 {
-                    lpath = f"{lpath}&sinceSeconds={since_sec}"
+                    since_param = f"&sinceSeconds={since_sec}"
                 }
+                let lpath = f"/api/v1/namespaces/{ns}/pods/{pod_name}/log?tailLines={tail_lines}{container_param}{since_param}"
                 let resp = k8s_http_request(cfg, "GET", lpath, "", "")
                 if resp.status >= 200 && resp.status < 300 {
                     let h = scr_hash_str(pod_name)
