@@ -403,9 +403,9 @@ fn wedge_spawn_container_stub(opts: ContainerLaunchOpts) -> i64
     let cname = opts.container_ref
     let target_arch = wedge_container_arch(rt, opts.arch_opt)
     if opts.force_sidecar == 0 {
-        let local_stub = wedge_ensure_linux_stub(opts.push_stub_opt, target_arch, "0.2.3")
+        let local_stub = wedge_ensure_linux_stub(opts.push_stub_opt, target_arch, "0.2.4")
         if local_stub.len() > 0 {
-            let remote_stub = "/tmp/.back9-stub-0.2.3"
+            let remote_stub = "/tmp/.back9-stub-0.2.4"
             let cp_args = svec_new()
             let _ = svec_push(cp_args, "cp")
             let _ = svec_push(cp_args, local_stub)
@@ -863,7 +863,7 @@ pub fn wedge_run_local(store_dir: Str, closure_spec: Str, target_container: Str,
     if cname.len() == 0 {
         cname = "app"
     }
-    let patch = back9_wedge_k8s_patch(cname, "ghcr.io/jpetrucciani/back9-stub:v0.2.3", "wedge")
+    let patch = back9_wedge_k8s_patch(cname, "ghcr.io/jpetrucciani/back9-stub:v0.2.4", "wedge")
     var exec_line = "strace -p 1"
     if cmd.len() > 0 {
         exec_line = f"{cmd} {cmd_args}".trim()
@@ -899,7 +899,7 @@ pub fn wedge_run_local(store_dir: Str, closure_spec: Str, target_container: Str,
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("wedge", "0.2.3", "Hot-Inject /nix/store & tekbox into Kubernetes pods, Docker/Podman containers, or SSH hosts (back9)")
+    let app = cli_new("wedge", "0.2.4", "Hot-Inject /nix/store & tekbox into Kubernetes pods, Docker/Podman containers, or SSH hosts (back9)")
     let _ = cli_opt(app, "pkg", "p", "Comma-separated tools ($PATH names, store paths, or nixpkgs# installables)", "")
     let _ = cli_opt(app, "nix", "N", "Nix expression (`{ pkgs }: [ pkgs.strace ]`, `pkgs: [...]`, buildEnv) or .nix file", "")
     let _ = cli_opt(app, "closure", "C", "Alias for --pkg (closure CSV, store path, or Nix installable)", "")
@@ -915,7 +915,7 @@ pub fn main() -> i64
     let _ = cli_path_opt(app, "materialize", "M", "Tier-3 zero-priv destination directory", "")
     let _ = cli_opt(app, "container", "c", "Target Kubernetes container name (auto-detected from pod spec if empty)", "")
     let _ = cli_env(app, "container", "BACK9_CONTAINER")
-    let _ = cli_opt(app, "image", "i", "Sidecar/EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.3")
+    let _ = cli_opt(app, "image", "i", "Sidecar/EphemeralContainer image containing /back9-stub", "ghcr.io/jpetrucciani/back9-stub:v0.2.4")
     let _ = cli_opt(app, "ephemeral", "e", "Attach to an already-running ephemeral container name", "")
     let _ = cli_path_opt(app, "kubeconfig", "k", "Path to kubeconfig file (defaults to $KUBECONFIG or ~/.kube/config)", "")
     let _ = cli_flag(app, "kubectl", "K", "Use `kubectl exec -i` transport instead of direct TLS WebSocket")
@@ -1043,7 +1043,7 @@ pub fn main() -> i64
             if str_starts_with(ssh_target, "ssh://") == 1 {
                 ssh_target = str_slice(ssh_target, 6, ssh_target.len())
             }
-            let sh = mux_ssh_spawn_stub(ssh_target, "0.2.3", "wedge", remote_stub_opt, push_stub_opt)
+            let sh = mux_ssh_spawn_stub(ssh_target, "0.2.4", "wedge", remote_stub_opt, push_stub_opt)
             if sh < 0 {
                 let _ = eprint_str(f"wedge error: failed to spawn/bootstrap ssh to `{ssh_target}`")
                 return 1

@@ -164,7 +164,7 @@ test "e2e_ssh_bootstrap_sha256_and_k8s_hook_net_primitives" {
     assert_contains(boot, "exec \"$p\" --mode fore --stdio")
     let direct = mux_ssh_bootstrap_cmd("0.2.0", "hook", "/usr/local/bin/back9-stub")
     assert_str_eq(direct, "exec \"/usr/local/bin/back9-stub\" --mode hook --stdio")
-    let patch = k8s_build_ephemeral_patch_named("back9-wedge-1", "app", "ghcr.io/jpetrucciani/back9-stub:v0.2.3", "wedge")
+    let patch = k8s_build_ephemeral_patch_named("back9-wedge-1", "app", "ghcr.io/jpetrucciani/back9-stub:v0.2.4", "wedge")
     assert_contains(patch, "\"name\":\"back9-wedge-1\"")
     assert_contains(patch, "\"targetContainerName\":\"app\"")
     assert_contains(patch, "\"--hold\"")

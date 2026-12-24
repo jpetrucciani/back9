@@ -4,6 +4,20 @@ All notable changes to `back9` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-24
+
+### Added
+
+- **Automatic cleanup for log tracking** (`bins/scramble.tek`) frees the map that tracks per-pod log lengths when `scramble` finishes following logs.
+
+### Changed
+
+- **Upgraded the Nix toolchain to Tektite 0.2.1** (`default.nix`) by updating the pinned `jpetrucciani/nix` revision.
+
+### Fixed
+
+- **Resolved Tektite 0.2.1 lint warnings** (`bins/back9_stub.tek`, `bins/scramble.tek`, `bins/chip.tek`) by simplifying search path and Kubernetes URL construction, using `str_pad_right` for column padding, and removing unused imports.
+
 ## [0.2.3] - 2026-12-21
 
 ### Fixed

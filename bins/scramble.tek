@@ -247,7 +247,7 @@ fn scr_hash_str(s: Str) -> i64 {
 pub fn main() -> i64
     needs { SysRaw }
 {
-    let app = cli_new("scramble", "0.2.3", "Selector-wide multi-pod & multi-container fan-out (`ps`, `logs`, `exec`) (back9)")
+    let app = cli_new("scramble", "0.2.4", "Selector-wide multi-pod & multi-container fan-out (`ps`, `logs`, `exec`) (back9)")
     let _ = cli_opt(app, "namespace", "n", "Kubernetes namespace (overrides k8s://<ns>/...)", "")
     let _ = cli_env(app, "namespace", "BACK9_NAMESPACE")
     let _ = cli_opt(app, "selector", "l", "Kubernetes label selector (e.g. `app=api,env=prod`) or Docker name/label filter", "")
