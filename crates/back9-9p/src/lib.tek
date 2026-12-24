@@ -628,7 +628,7 @@ pub fn ninep_handle_frame(srv: NinePServer, req: Bytes) -> Bytes
         }
         let _ = ninep_close_fid_fd(srv, fid)
         if mode & 61440 != 16384 {
-            let open_flags = flags & 515 | 524288
+            let open_flags = (flags & 515) | 524288
             var ofd = -1
             trusted {
                 ofd = fd_open(abs, open_flags, 0)
@@ -665,7 +665,7 @@ pub fn ninep_handle_frame(srv: NinePServer, req: Bytes) -> Bytes
             return ninep_err(tag, 13)
         }
         let _ = ninep_close_fid_fd(srv, fid)
-        let open_flags = flags & 3 | 64 | 512 | 524288
+        let open_flags = (flags & 3) | 64 | 512 | 524288
         var ofd = -1
         trusted {
             ofd = fd_open(abs, open_flags, mode & 511)
