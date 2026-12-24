@@ -826,7 +826,7 @@ fn k8s_ws_write_all(conn: K8sWsConn, data: Bytes) -> i64 {
 pub fn k8s_ws_encode_client_frame(opcode: i64, payload: Bytes, mask_seed: i64) -> Bytes {
     let n = bytes_len(payload)
     let out = bytes_new()
-    let _ = bytes_push_u8(out, 128 | opcode & 15)
+    let _ = bytes_push_u8(out, 128 | (opcode & 15))
     if n < 126 {
         let _ = bytes_push_u8(out, 128 | n)
     } else if n < 65536 {
@@ -836,10 +836,10 @@ pub fn k8s_ws_encode_client_frame(opcode: i64, payload: Bytes, mask_seed: i64) -
         let _ = bytes_push_u8(out, 128 | 127)
         let _ = bytes_push_u64_be(out, n)
     }
-    let m0 = mask_seed & 255 ^ 165
-    let m1 = mask_seed >> 8 & 255 ^ 90
-    let m2 = mask_seed >> 16 & 255 ^ 60
-    let m3 = mask_seed >> 24 & 255 ^ 195
+    let m0 = (mask_seed & 255) ^ 165
+    let m1 = ((mask_seed >> 8) & 255) ^ 90
+    let m2 = ((mask_seed >> 16) & 255) ^ 60
+    let m3 = ((mask_seed >> 24) & 255) ^ 195
     let _ = bytes_push_u8(out, m0)
     let _ = bytes_push_u8(out, m1)
     let _ = bytes_push_u8(out, m2)
@@ -1098,20 +1098,20 @@ pub fn k8s_ws_poll_recv(inout conn: K8sWsConn, timeout_ms: i64) -> Bytes {
         let b0 = buf_get(conn.rx_buf, 0)
         let b1 = buf_get(conn.rx_buf, 1)
         let opcode = b0 & 15
-        let masked = b1 >> 7 & 1
+        let masked = (b1 >> 7) & 1
         var plen = b1 & 127
         var hdr = 2
         if plen == 126 {
             if buf_len(conn.rx_buf) < 4 {
                 break
             }
-            plen = buf_get(conn.rx_buf, 2) << 8 | buf_get(conn.rx_buf, 3)
+            plen = (buf_get(conn.rx_buf, 2) << 8) | buf_get(conn.rx_buf, 3)
             hdr = 4
         } else if plen == 127 {
             if buf_len(conn.rx_buf) < 10 {
                 break
             }
-            plen = buf_get(conn.rx_buf, 6) << 24 | buf_get(conn.rx_buf, 7) << 16 | buf_get(conn.rx_buf, 8) << 8 | buf_get(conn.rx_buf, 9)
+            plen = (buf_get(conn.rx_buf, 6) << 24) | (buf_get(conn.rx_buf, 7) << 16) | (buf_get(conn.rx_buf, 8) << 8) | buf_get(conn.rx_buf, 9)
             hdr = 10
         }
         var mask_len = 0
@@ -1383,9 +1383,9 @@ pub fn k8s_attach_ephemeral_stub(cfg: K8sConfig, ns: Str, pod: Str, target_conta
 }
 
 pub fn l3_ip_to_str(ip: i64) -> Str {
-    let a = ip >> 24 & 255
-    let b = ip >> 16 & 255
-    let c = ip >> 8 & 255
+    let a = (ip >> 24) & 255
+    let b = (ip >> 16) & 255
+    let c = (ip >> 8) & 255
     let d = ip & 255
     return f"{a}.{b}.{c}.{d}"
 }
@@ -1398,14 +1398,14 @@ pub fn l3_str_to_ip(s: Str) -> i64 {
     let b = str_to_i64(str_split_get(s, ".", 1), 0) & 255
     let c = str_to_i64(str_split_get(s, ".", 2), 0) & 255
     let d = str_to_i64(str_split_get(s, ".", 3), 0) & 255
-    return a << 24 | b << 16 | c << 8 | d
+    return (a << 24) | (b << 16) | (c << 8) | d
 }
 
 pub fn l3_ipv4_checksum(data: Bytes, off: i64, len: i64) -> i64 {
     var sum = 0
     var i = 0
     while i + 1 < len {
-        let word = bytes_get_u8(data, off + i) << 8 | bytes_get_u8(data, off + i + 1)
+        let word = (bytes_get_u8(data, off + i) << 8) | bytes_get_u8(data, off + i + 1)
         sum = sum + word
         i = i + 2
     }
@@ -1420,10 +1420,10 @@ pub fn l3_ipv4_checksum(data: Bytes, off: i64, len: i64) -> i64 {
 
 pub fn l3_l4_checksum(src_ip: i64, dst_ip: i64, proto: i64, seg: Bytes) -> i64 {
     let n = bytes_len(seg)
-    var sum = (src_ip >> 16 & 65535) + (src_ip & 65535) + (dst_ip >> 16 & 65535) + (dst_ip & 65535) + (proto & 255) + n
+    var sum = ((src_ip >> 16) & 65535) + (src_ip & 65535) + ((dst_ip >> 16) & 65535) + (dst_ip & 65535) + (proto & 255) + n
     var i = 0
     while i + 1 < n {
-        sum = sum + (bytes_get_u8(seg, i) << 8 | bytes_get_u8(seg, i + 1))
+        sum = sum + ((bytes_get_u8(seg, i) << 8) | bytes_get_u8(seg, i + 1))
         i = i + 2
     }
     if i < n {
@@ -1601,7 +1601,7 @@ pub fn net_egress_handle_packet(inout eng: NetEgressEngine, pkt: Bytes) -> Bytes
     if n < 20 {
         return bytes_new()
     }
-    let ver = bytes_get_u8(pkt, 0) >> 4 & 15
+    let ver = (bytes_get_u8(pkt, 0) >> 4) & 15
     let ihl = (bytes_get_u8(pkt, 0) & 15) * 4
     if ver != 4 || ihl < 20 || ihl > n {
         return bytes_new()
@@ -1650,7 +1650,7 @@ pub fn net_egress_handle_packet(inout eng: NetEgressEngine, pkt: Bytes) -> Bytes
         let sport = bytes_read_u16_be(pkt, ihl)
         let dport = bytes_read_u16_be(pkt, ihl + 2)
         let seq = bytes_read_u32_be(pkt, ihl + 4)
-        let doff = (bytes_get_u8(pkt, ihl + 12) >> 4 & 15) * 4
+        let doff = ((bytes_get_u8(pkt, ihl + 12) >> 4) & 15) * 4
         let flags = bytes_get_u8(pkt, ihl + 13)
         if doff < 20 || ihl + doff > n {
             return bytes_new()
