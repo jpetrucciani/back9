@@ -20,12 +20,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jpetrucciani/actions/tektite/setup@aaf469cd65397ed39d7df4bf7591a7bc151e9aeb
+      - uses: jpetrucciani/actions/jix/setup@aaf469cd65397ed39d7df4bf7591a7bc151e9aeb
         with:
           cache: true
 
       - name: Format, check, lint, version sync & test
-        shell: bash
+        shell: nix-shell --run "bash {0}"
         run: |
           set -euo pipefail
 
