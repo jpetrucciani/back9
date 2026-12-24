@@ -20,15 +20,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jpetrucciani/actions/jix/setup@aaf469cd65397ed39d7df4bf7591a7bc151e9aeb
+      - uses: actions/setup-python@v5
         with:
-          cache: true
+          python-version: '3.12'
 
-      - name: Install pinned Tektite and Python
-        shell: bash
-        run: |
-          tools="$(nix-build --no-out-link -A ciTools)"
-          echo "$tools/bin" >> "$GITHUB_PATH"
+      - uses: jpetrucciani/actions/tektite/setup@80a4d57df1b7af2a695fb85de3bff5ee7da5d5b9
+        with:
+          version: '0.3.0'
 
       - name: Check formatting
         shell: bash
