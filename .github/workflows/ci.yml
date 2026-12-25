@@ -26,7 +26,7 @@ jobs:
 
       - uses: jpetrucciani/actions/tektite/setup@80a4d57df1b7af2a695fb85de3bff5ee7da5d5b9
         with:
-          version: '0.3.0'
+          version: '0.3.2'
 
       - name: Check formatting
         shell: bash
