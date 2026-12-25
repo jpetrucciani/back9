@@ -24,9 +24,9 @@ jobs:
         with:
           python-version: '3.12'
 
-      - uses: jpetrucciani/actions/tektite/setup@80a4d57df1b7af2a695fb85de3bff5ee7da5d5b9
+      - uses: jpetrucciani/actions/tektite/setup@195edada20327258965b1f1ab95d2cd10ad58846
         with:
-          version: '0.3.0'
+          version: '0.3.2'
 
       - name: Check formatting
         shell: bash
