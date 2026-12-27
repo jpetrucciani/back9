@@ -89,4 +89,5 @@ in
   env = (old.env or { }) // envVars;
 })) // {
   inherit pkg scripts;
+  inherit (pkgs) tektite;
 }
