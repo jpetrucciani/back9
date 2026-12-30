@@ -2,8 +2,8 @@
     (fetchTarball {
       # nixup: pin=jpetrucciani/nix;
       name = "jpetrucciani-2026-12-30";
-      url = "https://github.com/jpetrucciani/nix/archive/b60620673e650c7fbbb92c5f83d08ec8dc06a213.tar.gz";
-      sha256 = "1xg29v3szlbvyzbwmz2cdh6scdxxrw5c6i5r38vs0j11ixh9j1jv";
+      url = "https://github.com/jpetrucciani/nix/archive/c9a34040792f48659a75b5ca1fec4b0d2f0e82c5.tar.gz";
+      sha256 = "0lgy6z66vd2r0g4b79nqvj0hp6ncck1hdb8hqnpiw6npimcg8sgr";
     })
     { }
 
