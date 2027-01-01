@@ -1,0 +1,26 @@
+[env]
+kind = "nix-shell"
+# tektite.toml supplies pkg.version only.
+inputs = ["default.nix"]
+
+[checks]
+timeout_secs = 1800
+fmt = { cmd = "./scripts/check-tektite.sh fmt", group = "source", retry = false }
+versions = { cmd = "python3 scripts/check-versions.py", group = "source", retry = false }
+check_lint = { cmd = "./scripts/check-tektite.sh lint", group = "source", retry = false }
+# Both test commands share target/.
+test = { cmd = "tektite test .", group = "tests", retry = false }
+doc = { cmd = "tektite test --doc .", group = "tests", retry = false }
+tla = { cmd = "./scripts/verify-tla.sh", group = "tla", retry = false }
+smoke = { cmd = "./scripts/smoke-pkg.sh", group = "package", retry = false }
+
+[risk]
+high = [
+  # Release triggers and changelog (REQ-0059).
+  "tektite.toml", "Cargo.toml", "Cargo.lock", "CHANGELOG.md", ".github/workflows/release.yml",
+  # Export confinement, closure filtering and session transport (REQ-0060–0064).
+  "crates/back9-9p/**", "crates/back9-fuse/**", "crates/back9-mux/**", "crates/back9-net/**",
+  "bins/back9_stub.tek", "bins/fore.tek", "bins/chip.tek", "bins/wedge.tek",
+  "bins/hook.tek", "bins/slice.tek", "tests/back9_e2e_test.tek",
+]
+medium = ["bins/*.tek", "scripts/**", "tla/**"]
